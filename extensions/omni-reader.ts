@@ -194,6 +194,7 @@ function extractErrorMessage(body: string): string {
 async function postChat(
 	content: EnginePart[],
 	signal: AbortSignal | undefined,
+	reasoningEffort?: string,
 ): Promise<ChatResult> {
 	let res: Response;
 	try {
@@ -205,6 +206,11 @@ async function postChat(
 				// resolves the default itself (see PLAN.md).
 				messages: [{ role: "user", content }],
 				stream: false,
+				// Radiance dials thinking per request; pi's session thinking
+				// level does not reach this raw fetch, so the tool param sets
+				// it explicitly (default: minimal — see radiance-video-findings.md:
+				// ~90 % of xhigh's quality at ~55 % of the time).
+				...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
 			}),
 			signal,
 		});
@@ -303,6 +309,15 @@ export default async function (pi: ExtensionAPI) {
 					description: "Detail budget for image/file parts. Default: auto.",
 				}),
 			),
+			reasoning: Type.Optional(
+				StringEnum(["none", "minimal", "low", "medium", "high", "xhigh"] as const, {
+					description:
+						"Engine thinking effort for this request. Default: minimal " +
+						"(~90 % of xhigh's detail at ~55 % of the time); use " +
+						"`none` for terse one-shot answers, `xhigh` when fine " +
+						"frame-level detail matters.",
+				}),
+			),
 		}),
 
 		async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
@@ -355,7 +370,11 @@ export default async function (pi: ExtensionAPI) {
 				}
 			};
 
-			let result = await postChat([{ type: "text", text: prompt }, partFor(route)], signal);
+			let result = await postChat(
+				[{ type: "text", text: prompt }, partFor(route)],
+				signal,
+				params.reasoning ?? "minimal",
+			);
 
 			// Animated webp: try the video path, fall back to image_url if the
 			// engine refuses it (only the first frame would be seen then).
@@ -364,6 +383,7 @@ export default async function (pi: ExtensionAPI) {
 				const fallback = await postChat(
 					[{ type: "text", text: prompt }, { type: "image_url", image_url: detail ? { url: dataUrl, detail } : { url: dataUrl } }],
 					signal,
+					params.reasoning ?? "minimal",
 				);
 				if (fallback.ok) {
 					result = fallback;
@@ -397,7 +417,14 @@ export default async function (pi: ExtensionAPI) {
 
 			return {
 				content: [{ type: "text", text }],
-				details: { path, mime, route: usedRoute, keys, usage: result.usage },
+				details: {
+					path,
+					mime,
+					route: usedRoute,
+					keys,
+					reasoning: params.reasoning ?? "minimal",
+					usage: result.usage,
+				},
 			};
 		},
 	});
