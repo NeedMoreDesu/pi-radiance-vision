@@ -35,12 +35,13 @@
  *     Requires the session model to accept image input; degrades with a
  *     clear message otherwise. Flow A's answer still works without it.
  *
- *   omni_file_full_ingest  (context-resident media, Radiance-scoped)
+ *   omni_file_full_ingest  (context-resident files, Radiance-scoped)
  *     Puts the file itself into the session context once, instead of
  *     answering per question: for a file the user will ask many questions
  *     about, enquire re-reads it on every enquire, while ingest pays the
- *     media cost once and keeps it in context. The bytes ride as an
- *     ImageContent block with the real MIME; a scoped
+ *     cost once and keeps it resident. GIFs are transcoded to MP4, PDFs
+ *     are rendered to page images (capped), text/code files inline as
+ *     text; video/stills ride as ImageContent with the real MIME. A scoped
  *     `before_provider_request` rewriter turns video/GIF parts into
  *     Radiance `video_url` parts when the request goes to the local
  *     engine, and swaps them for an explanatory text placeholder when it
@@ -61,7 +62,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { readFileSync, statSync, mkdtempSync, rmSync } from "node:fs";
+import { readFileSync, statSync, mkdtempSync, rmSync, readdirSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { basename, extname, join } from "node:path";
 import { tmpdir, homedir } from "node:os";
@@ -78,6 +79,14 @@ const MAX_SLIDES = 6;
 const SLIDE_MAX_PX = 768;
 /** exec timeout for local frame/page extraction. */
 const EXTRACT_TIMEOUT_MS = 60_000;
+
+/** Ingest limits for the context-resident path (omni_file_full_ingest). */
+const MAX_INGEST_PAGES = 12;
+const MAX_INGEST_TEXT_BYTES = 1024 * 1024;
+const INGEST_TEXT_EXTS: ReadonlySet<string> = new Set([
+	"txt", "text", "md", "markdown", "log", "csv", "tsv", "json", "jsonl",
+	"yaml", "yml", "toml", "ini", "cfg", "conf",
+]);
 
 const KEY_INSTRUCTION =
 	"\n\nIf any moment or visual is load-bearing for understanding this answer, " +
@@ -685,8 +694,9 @@ export default async function (pi: ExtensionAPI) {
 		name: "omni_file_full_ingest",
 		label: "Omni File Full Ingest",
 		description: [
-			"Fully load a media file (video, animated GIF, still image) into the",
-			"current session context, once. Use this when the user plans to ask",
+			"Fully load a file into the current session context, once: video,",
+			"animated GIF (transcoded to MP4), still image, PDF (rendered as page",
+			"images), or text/code file. Use this when the user plans to ask",
 			"several questions about the same file: omni_file_enquire has to",
 			'"read" the file again on every enquire, while ingest is a one-time '
 			+ "action — but it costs context: the file is re-sent with every "
@@ -694,16 +704,15 @@ export default async function (pi: ExtensionAPI) {
 			+ "omni_file_enquire.",
 			"Video/GIF motion is only preserved on the local Radiance engine "
 			+ "(port 8092); requests to other providers replace the clip with a "
-			+ "text explanation instead of attaching it. Still images work on any "
-			+ "image-capable provider. PDFs and text files are not ingestible — "
-			+ "use omni_file_enquire (documents) or the built-in read (text/code).",
+			+ "text explanation instead of attaching it. PDF pages (capped), "
+			+ "still images, and text work on any provider.",
 		].join("\n"),
-		promptSnippet: "load a video/GIF/image into the session context once, for repeated questions about it",
+		promptSnippet: "load a video/GIF/image/PDF/text file into the session context once, for repeated questions about it",
 		promptGuidelines: [
 			"Use omni_file_full_ingest only when the user will ask multiple questions about the same video/GIF/image: it loads the file into context permanently (re-sent every turn), while omni_file_enquire re-reads the file per question at no lasting context cost.",
 		],
 		parameters: Type.Object({
-			path: Type.String({ description: "Path to the video/GIF/image file." }),
+			path: Type.String({ description: "Path to the file to ingest (video, GIF, image, PDF, or text)." }),
 		}),
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -723,17 +732,86 @@ export default async function (pi: ExtensionAPI) {
 			}
 
 			const mime = sniffMime(path, buf.subarray(0, 16));
-			const still = mime === "image/png" || mime === "image/jpeg" || mime === "image/webp" || mime === "image/bmp";
-			const motion = MOTION_MIME_RE.test(mime);
+			const radiance = isRadianceCtx(ctx);
+			const name = basename(path);
+
+			// --- PDF: render pages to images ---------------------------------
+			if (mime === "application/pdf") {
+				let rendered: { pages: Buffer[]; total: number };
+				try {
+					rendered = await renderPdfPages(path, MAX_INGEST_PAGES);
+				} catch (err) {
+					return {
+						content: [{ type: "text", text: `omni_file_full_ingest: cannot render ${name}: ${(err as Error).message}` }],
+						details: { path, mime },
+						isError: true,
+					};
+				}
+				const totalBytes = rendered.pages.reduce((n, p) => n + p.length, 0);
+				if (totalBytes > MAX_BODY_MIB * 1024 * 1024) {
+					return {
+						content: [{ type: "text", text: `omni_file_full_ingest: ${name} pages are too large to inline (${(totalBytes / 1048576).toFixed(1)} MiB rendered).` }],
+						details: { path, mime },
+						isError: true,
+					};
+				}
+				const truncated = rendered.pages.length < rendered.total;
+				const content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> = [
+					{
+						type: "text",
+						text:
+							`Ingested ${name}: rendered ${rendered.pages.length} of ${rendered.total} pages to images (100 dpi) ` +
+							`into the session context${truncated ? ` — pages beyond ${MAX_INGEST_PAGES} were dropped; use omni_file_enquire to reach them` : ""}. ` +
+							"Re-sent with every request from now on; works on any image-capable provider.",
+					},
+				];
+				for (const [i, page] of rendered.pages.entries()) {
+					content.push({ type: "text", text: `[page ${i + 1}/${rendered.pages.length}]` });
+					content.push({ type: "image", data: page.toString("base64"), mimeType: "image/png" });
+				}
+				return { content, details: { path, mime, pages: rendered.pages.length, total: rendered.total, truncated } };
+			}
+
+			// --- text/code: inline as text -----------------------------------
+			if (!mime.startsWith("video/") && mime !== "image/gif" && looksTextual(path, buf) && !EXT_MIME[extname(path).toLowerCase().replace(/^\./, "")]) {
+				if (buf.length > MAX_INGEST_TEXT_BYTES) {
+					return {
+						content: [{ type: "text", text: `omni_file_full_ingest: ${name} is too large to ingest as text (>${MAX_INGEST_TEXT_BYTES / 1048576} MiB); use the built-in read instead.` }],
+						details: { path, mime },
+						isError: true,
+					};
+				}
+				return {
+					content: [
+						{ type: "text", text: `Ingested ${name} (${(buf.length / 1024).toFixed(1)} KiB of text) into the session context. Re-sent with every request from now on.` },
+						{ type: "text", text: buf.toString("utf8") },
+					],
+					details: { path, mime: "text/plain", sizeBytes: buf.length },
+				};
+			}
+
+			// --- media: GIF transcodes to MP4, video/stills ride as-is -------
+			let payload: Buffer = buf;
+			let payloadMime = mime;
+			let transcoded = false;
+			if (mime === "image/gif") {
+				const mp4 = await gifToMp4(path);
+				if (mp4) {
+					payload = mp4;
+					payloadMime = "video/mp4";
+					transcoded = true;
+				}
+			}
+			const motion = MOTION_MIME_RE.test(payloadMime);
+			const still = !motion;
 			if (!motion && !still) {
 				return {
 					content: [
 						{
 							type: "text",
 							text:
-								`omni_file_full_ingest: ${basename(path)} (${mime}) is not ingestible media. ` +
-								"Documents (PDF) go through omni_file_enquire — the engine caches document content, " +
-								"so repeated enquires do not re-render pages; text/code files belong to the built-in read tool.",
+								`omni_file_full_ingest: ${name} (${mime}) is not ingestible. ` +
+								"Ingestible: video, GIF, still images, PDFs (as page images), and text/code files.",
 						},
 					],
 					details: { path, mime },
@@ -741,13 +819,13 @@ export default async function (pi: ExtensionAPI) {
 				};
 			}
 
-			const b64 = buf.toString("base64");
+			const b64 = payload.toString("base64");
 			if (b64.length > MAX_BODY_MIB * 1024 * 1024) {
 				return {
 					content: [
 						{
 							type: "text",
-							text: `omni_file_full_ingest: ${basename(path)} is too large to inline (base64 would exceed ${MAX_BODY_MIB} MiB).`,
+							text: `omni_file_full_ingest: ${name} is too large to inline (base64 would exceed ${MAX_BODY_MIB} MiB).`,
 						},
 					],
 					details: { path, mime },
@@ -755,11 +833,10 @@ export default async function (pi: ExtensionAPI) {
 				};
 			}
 
-			const radiance = isRadianceCtx(ctx);
-			const sizeMiB = (buf.length / (1024 * 1024)).toFixed(1);
+			const sizeMiB = (payload.length / (1024 * 1024)).toFixed(1);
 			const header = motion
-				? `Ingested ${basename(path)} (${mime}, ${sizeMiB} MiB) into the session context. It is re-sent with every request from now on: on the local Radiance engine it arrives as video (motion preserved); on other providers it is replaced by a placeholder explaining the omission. This session's model is ${providerLabel(ctx)}${radiance ? " (Radiance — motion preserved)." : " — NOT Radiance: video/GIF motion will NOT reach it; use omni_file_enquire for understanding here."}`
-				: `Ingested ${basename(path)} (${mime}, ${sizeMiB} MiB) into the session context as a still image. It is re-sent with every request from now on and works on any image-capable provider.`;
+				? `Ingested ${name}${transcoded ? ` (GIF transcoded to MP4, ${sizeMiB} MiB — was ${(buf.length / (1024 * 1024)).toFixed(1)} MiB)` : ` (${payloadMime}, ${sizeMiB} MiB)`} into the session context. It is re-sent with every request from now on: on the local Radiance engine it arrives as video (motion preserved); on other providers it is replaced by a placeholder explaining the omission. This session's model is ${providerLabel(ctx)}${radiance ? " (Radiance — motion preserved)." : " — NOT Radiance: video/GIF motion will NOT reach it; use omni_file_enquire for understanding here."}`
+				: `Ingested ${name} (${payloadMime}, ${sizeMiB} MiB) into the session context as a still image. It is re-sent with every request from now on and works on any image-capable provider.`;
 
 			return {
 				content: [
@@ -767,9 +844,9 @@ export default async function (pi: ExtensionAPI) {
 					// The real MIME rides along: the provider-boundary rewriter
 					// turns video/GIF data URLs into Radiance `video_url` parts
 					// (or placeholders elsewhere).
-					{ type: "image", data: b64, mimeType: mime },
+					{ type: "image", data: b64, mimeType: payloadMime },
 				],
-				details: { path, mime, sizeBytes: buf.length, motion, radiance },
+				details: { path, mime, payloadMime, sizeBytes: payload.length, transcoded, radiance },
 			};
 		},
 	});
@@ -821,6 +898,79 @@ export default async function (pi: ExtensionAPI) {
 // ---------------------------------------------------------------------------
 // Extraction helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * Transcode a GIF to MP4 so the ingest path rides the verified video
+ * route end to end (pi passes the MIME through untouched; the provider
+ * boundary rewriter maps video/mp4 to Radiance's `video_url`). Returns
+ * undefined if ffmpeg is unavailable or fails — callers fall back to the
+ * raw GIF.
+ */
+async function gifToMp4(path: string): Promise<Buffer | undefined> {
+	let dir: string | undefined;
+	try {
+		const ffmpeg = await bin("ffmpeg");
+		dir = mkdtempSync(join(tmpdir(), "omni-ingest-"));
+		const out = join(dir, "clip.mp4");
+		await execFileAsync(ffmpeg, [
+			"-i", path,
+			// yuv420p needs even dimensions; GIFs are often odd.
+			"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+			"-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "28",
+			"-movflags", "+faststart", "-an", "-y", out,
+		], { timeout: EXTRACT_TIMEOUT_MS });
+		return readFileSync(out);
+	} catch {
+		return undefined;
+	} finally {
+		if (dir) rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+/** Render PDF pages to PNGs (pages 1..min(total, maxPages)) for ingest. */
+async function renderPdfPages(
+	path: string,
+	maxPages: number,
+): Promise<{ pages: Buffer[]; total: number }> {
+	const pdftoppm = await bin("pdftoppm");
+	const dir = mkdtempSync(join(tmpdir(), "omni-pages-"));
+	try {
+		// pdfinfo lives next to pdftoppm in poppler-utils.
+		const pdfinfo = pdftoppm.replace(/pdftoppm$/, "pdfinfo");
+		let total = maxPages;
+		try {
+			const { stdout } = await execFileAsync(pdfinfo, [path], { timeout: EXTRACT_TIMEOUT_MS });
+			const match = stdout.match(/^Pages:\s+(\d+)/m);
+			if (match) total = Number.parseInt(match[1], 10);
+		} catch {
+			// unknown page count: render up to maxPages and see what comes out
+		}
+		const n = Math.max(1, Math.min(maxPages, total));
+		await execFileAsync(
+			pdftoppm,
+			["-png", "-r", "100", "-f", "1", "-l", String(n), path, join(dir, "page")],
+			{ timeout: EXTRACT_TIMEOUT_MS },
+		);
+		const pages = readdirSync(dir)
+			.filter((f) => /^page.*\.png$/i.test(f))
+			.sort((a, b) => {
+				const na = Number.parseInt(a.match(/(\d+)/)?.[1] ?? "0", 10);
+				const nb = Number.parseInt(b.match(/(\d+)/)?.[1] ?? "0", 10);
+				return na - nb;
+			})
+			.map((f) => readFileSync(join(dir, f)));
+		return { pages, total };
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+/** Cheap textual heuristic: known text extension, or no NUL in the head. */
+function looksTextual(path: string, buf: Buffer): boolean {
+	const ext = extname(path).toLowerCase().replace(/^\./, "");
+	if (INGEST_TEXT_EXTS.has(ext)) return true;
+	return !buf.subarray(0, 8192).includes(0);
+}
 
 /** Media duration in seconds via ffprobe, or undefined if unobtainable. */
 async function probeDuration(path: string): Promise<number | undefined> {

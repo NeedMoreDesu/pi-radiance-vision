@@ -78,20 +78,32 @@ test, token/latency notes) is still open — see `PLAN.md`.
 
 `omni_file_full_ingest` puts the file itself into the session context once —
 for a file the user will ask many questions about, enquire re-reads it per
-question, while ingest pays the media cost once (~800 prompt tokens for a
-clip, mostly prefix-cached on resend) and keeps it resident. The bytes ride
-as an `ImageContent` block with the real MIME; pi's normal image machinery
-stores and resends them. A `before_provider_request` rewriter (scoped to the
-openai-completions shape) then:
+question, while ingest pays the cost once and keeps it resident:
+
+- **video** rides as-is;
+- **GIFs are transcoded to MP4** (ffmpeg), so they ride the verified video
+  route end to end — and shrink (a 3.4 MiB GIF became 0.2 MiB);
+- **PDFs are rendered to page images** (pdftoppm, 100 dpi, first 12 pages),
+  which works on any image-capable provider;
+- **text/code files** inline as text;
+- **stills** ride as-is.
+
+Video/GIF bytes ride as an `ImageContent` block with the real MIME; pi's
+normal image machinery stores and resends them. A `before_provider_request`
+rewriter (scoped to the openai-completions shape) then:
 
 - on Radiance (localhost:8092): converts video/GIF `image_url` parts into
   `video_url` parts — the engine's motion path;
 - on any other provider: swaps them for a text placeholder explaining the
   omission (and points at enquire), since those APIs cannot receive video.
 
-Still images pass through untouched and work on any image-capable provider.
-PDFs/text are refused with guidance (the engine's document cache already
-makes repeated enquires cheap for documents).
+Still images and PDF page images pass through untouched and work on any
+image-capable provider; text works everywhere.
+
+Verified against the live engine: Radiance receives a GIF on the `video_url`
+path and describes the *moving* clip ("a screaming marmot with text 'Mods!'")
+— so the motion path works once the rewrite fires; the ingest-time transcode
+removes any dependence on how GIFs survive pi's image pipeline.
 
 Known open questions for the live test: how pi serializes a video-MIME
 ImageContent (assumed `image_url` data URL), TUI rendering of the part, and
