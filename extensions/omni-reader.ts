@@ -298,13 +298,14 @@ function stripKeyTrailer(text: string): { text: string; keys: string | null } {
 const MOTION_MIME_RE = /^(video\/|image\/gif$)/;
 
 /**
- * In-memory store for natively-ingested documents. The base64 never
- * enters the conversation as tokens — only a small marker does — and the
- * provider-boundary rewriter swaps the marker for a real `file` part when
- * the request goes to Radiance. Lost on pi restart: the marker then
- * degrades to an explanatory note instead of failing the request.
+ * In-memory store for marker-ingested files (motion video and native PDFs).
+ * The base64 never enters the conversation as tokens and never touches the
+ * session file — only a small marker does — and the provider-boundary
+ * rewriter swaps the marker for a real `video_url` / `file` part when the
+ * request goes to Radiance. Lost on pi restart: the marker then degrades to
+ * an explanatory note instead of failing the request.
  */
-const ingestStore = new Map<string, { filename: string; mime: string; b64: string }>();
+const ingestStore = new Map<string, { filename: string; mime: string; b64: string; kind: "pdf" | "video" }>();
 
 const INGEST_MARKER_RE = /\[omni-ingest:([a-z0-9]+)\]/g;
 
@@ -782,7 +783,7 @@ export default async function (pi: ExtensionAPI) {
 						};
 					}
 					const id = newIngestId();
-					ingestStore.set(id, { filename: name, mime: "application/pdf", b64 });
+					ingestStore.set(id, { filename: name, mime: "application/pdf", b64, kind: "pdf" });
 					return {
 						content: [
 							{
@@ -851,7 +852,32 @@ export default async function (pi: ExtensionAPI) {
 				};
 			}
 
-			// --- media: GIF transcodes to MP4, video/stills ride as-is -------
+			// --- stills: ride as ImageContent (cross-provider, restart-safe) --
+			if (mime === "image/png" || mime === "image/jpeg" || mime === "image/webp" || mime === "image/bmp") {
+				const b64 = buf.toString("base64");
+				if (b64.length > MAX_BODY_MIB * 1024 * 1024) {
+					return {
+						content: [{ type: "text", text: `omni_file_full_ingest: ${name} is too large to inline (base64 would exceed ${MAX_BODY_MIB} MiB).` }],
+						details: { path, mime },
+						isError: true,
+					};
+				}
+				const sizeMiB = (buf.length / (1024 * 1024)).toFixed(1);
+				return {
+					content: [
+						{ type: "text", text: `Ingested ${name} (${mime}, ${sizeMiB} MiB) into the session context as a still image. It is re-sent with every request from now on and works on any image-capable provider.` },
+						{ type: "image", data: b64, mimeType: mime },
+					],
+					details: { path, mime, sizeBytes: buf.length },
+				};
+			}
+
+			// --- motion (video/GIF): marker path, like native PDFs ------------
+			// The bytes stay in the extension's memory; only the marker rides
+			// in context. The rewriter injects a `video_url` part on Radiance
+			// requests and a placeholder elsewhere. This keeps multi-MB
+			// base64 out of the session file entirely and sidesteps whatever
+			// pi's image pipeline does with video MIMEs.
 			let payload: Buffer = buf;
 			let payloadMime = mime;
 			let transcoded = false;
@@ -863,16 +889,14 @@ export default async function (pi: ExtensionAPI) {
 					transcoded = true;
 				}
 			}
-			const motion = MOTION_MIME_RE.test(payloadMime);
-			const still = !motion;
-			if (!motion && !still) {
+			if (!MOTION_MIME_RE.test(payloadMime)) {
 				return {
 					content: [
 						{
 							type: "text",
 							text:
 								`omni_file_full_ingest: ${name} (${mime}) is not ingestible. ` +
-								"Ingestible: video, GIF, still images, PDFs (as page images), and text/code files.",
+								"Ingestible: video, GIF, still images, PDFs (native or page images), and text/code files.",
 						},
 					],
 					details: { path, mime },
@@ -883,31 +907,25 @@ export default async function (pi: ExtensionAPI) {
 			const b64 = payload.toString("base64");
 			if (b64.length > MAX_BODY_MIB * 1024 * 1024) {
 				return {
-					content: [
-						{
-							type: "text",
-							text: `omni_file_full_ingest: ${name} is too large to inline (base64 would exceed ${MAX_BODY_MIB} MiB).`,
-						},
-					],
+					content: [{ type: "text", text: `omni_file_full_ingest: ${name} is too large to ingest (base64 would exceed ${MAX_BODY_MIB} MiB).` }],
 					details: { path, mime },
 					isError: true,
 				};
 			}
 
+			const id = newIngestId();
+			ingestStore.set(id, { filename: name, mime: payloadMime, b64, kind: "video" });
 			const sizeMiB = (payload.length / (1024 * 1024)).toFixed(1);
-			const header = motion
-				? `Ingested ${name}${transcoded ? ` (GIF transcoded to MP4, ${sizeMiB} MiB — was ${(buf.length / (1024 * 1024)).toFixed(1)} MiB)` : ` (${payloadMime}, ${sizeMiB} MiB)`} into the session context. It is re-sent with every request from now on: on the local Radiance engine it arrives as video (motion preserved); on other providers it is replaced by a placeholder explaining the omission. This session's model is ${providerLabel(ctx)}${radiance ? " (Radiance — motion preserved)." : " — NOT Radiance: video/GIF motion will NOT reach it; use omni_file_enquire for understanding here."}`
-				: `Ingested ${name} (${payloadMime}, ${sizeMiB} MiB) into the session context as a still image. It is re-sent with every request from now on and works on any image-capable provider.`;
+			const header =
+				`Ingested ${name}${transcoded ? ` (GIF transcoded to MP4, ${sizeMiB} MiB — was ${(buf.length / (1024 * 1024)).toFixed(1)} MiB)` : ` (${payloadMime}, ${sizeMiB} MiB)`} into the session context. ` +
+				"The clip is attached on Radiance requests (as video, motion preserved) and replaced by a placeholder on other providers. " +
+				`This session's model is ${providerLabel(ctx)}${radiance ? " (Radiance — motion preserved)." : " — NOT Radiance: video/GIF motion will NOT reach it; use omni_file_enquire for understanding here."} ` +
+				"The bytes live in the extension's memory, not in context tokens or the session file; a pi restart drops them (re-ingest if needed). " +
+				`[omni-ingest:${id}]`;
 
 			return {
-				content: [
-					{ type: "text", text: header },
-					// The real MIME rides along: the provider-boundary rewriter
-					// turns video/GIF data URLs into Radiance `video_url` parts
-					// (or placeholders elsewhere).
-					{ type: "image", data: b64, mimeType: payloadMime },
-				],
-				details: { path, mime, payloadMime, sizeBytes: payload.length, transcoded, radiance },
+				content: [{ type: "text", text: header }],
+				details: { path, mime, payloadMime, sizeBytes: payload.length, transcoded, radiance, id },
 			};
 		},
 	});
@@ -921,12 +939,13 @@ export default async function (pi: ExtensionAPI) {
 	//    On Radiance that must become a `video_url` part (the motion path);
 	//    on any other provider it would be rejected or misread, so it
 	//    becomes a text placeholder instead.
-	// 2. Natively-ingested PDFs leave only an `[omni-ingest:<id>]` marker in
-	//    context; the bytes live in the extension's memory. On Radiance the
-	//    marker is replaced by a `file` part (the engine's native document
-	//    path); elsewhere it becomes an explanatory placeholder. Because the
-	//    injection is deterministic from history, the prefix cache stays
-	//    stable across requests.
+	// 2. Ingested motion media and native PDFs leave only an
+	//    `[omni-ingest:<id>]` marker in context; the bytes live in the
+	//    extension's memory. On Radiance the marker is swapped for a
+	//    `video_url` part (motion) or a `file` part (documents); elsewhere
+	//    it becomes an explanatory placeholder. Because the injection is
+	//    deterministic from history, the prefix cache stays stable across
+	//    requests.
 	pi.on("before_provider_request", (event, ctx) => {
 		const payload = event.payload as
 			| { messages?: Array<{ role?: string; content?: unknown }> }
@@ -944,19 +963,27 @@ export default async function (pi: ExtensionAPI) {
 			const markerNote = (id: string): string => {
 				const rec = ingestStore.get(id);
 				if (radiance && rec) {
-					inject.push(
-						{ type: "text", text: `Ingested document (${rec.filename}) attached as the native file itself:` },
-						filePart(rec.filename, `data:${rec.mime};base64,${rec.b64}`),
-					);
+					if (rec.kind === "pdf") {
+						inject.push(
+							{ type: "text", text: `Ingested document (${rec.filename}) attached as the native file itself:` },
+							filePart(rec.filename, `data:${rec.mime};base64,${rec.b64}`),
+						);
+					} else {
+						inject.push(
+							{ type: "text", text: `Ingested clip (${rec.filename}) attached as video:` },
+							{ type: "video_url", video_url: { url: `data:${rec.mime};base64,${rec.b64}` } },
+						);
+					}
 					return "";
 				}
 				if (radiance) {
-					return "[omni-ingest: document data unavailable — pi restarted since ingest; re-ingest with omni_file_full_ingest if the document is still needed]";
+					return "[omni-ingest: data unavailable — pi restarted since ingest; re-ingest with omni_file_full_ingest if it is still needed]";
 				}
-				return (
-					`[An ingested PDF was omitted from this request: ${label} cannot receive native files. ` +
-					"Use omni_file_enquire for a text description of it here.]"
-				);
+				return rec?.kind === "video"
+					? `[An ingested video/GIF was omitted from this request: ${label} cannot receive video. ` +
+						`The clip stays in the session for Radiance-served models; use omni_file_enquire for a text description of it here.]`
+					: `[An ingested PDF was omitted from this request: ${label} cannot receive native files. ` +
+						`Use omni_file_enquire for a text description of it here.]`;
 			};
 			if (typeof content === "string") {
 				INGEST_MARKER_RE.lastIndex = 0;
