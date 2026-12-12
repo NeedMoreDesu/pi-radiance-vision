@@ -1,16 +1,16 @@
 /**
- * omni-reader — pi tool that lets a session understand files the built-in
+ * vision-reader — pi tool that lets a session understand files the built-in
  * `read` cannot: video, animated GIF, still images, PDFs, and text files.
  *
  * Everything is routed to the local Radiance engine (OpenAI-compatible
  * chat completions, default `http://127.0.0.1:8092/v1`, override with
- * `PI_OMNI_BASE_URL`) and the engine's text understanding comes back into
+ * `PI_VISION_BASE_URL`) and the engine's text understanding comes back into
  * the session as a tool result. The session model itself never needs image
  * input for that path — the engine does the seeing.
  *
  * Two tools:
  *
- *   omni_file_enquire  (flow A, the workhorse)
+ *   vision_file_enquire  (flow A, the workhorse)
  *     One round trip: file -> engine -> text answer. Routing is deliberately
  *     minimal — the extension separates *media* from *everything else* and
  *     lets the engine adjudicate the rest:
@@ -29,16 +29,16 @@
  *
  *     For media, the prompt asks the engine to end with a `KEY:` trailer
  *     naming the load-bearing moments/pages; the trailer is parsed out and
- *     turned into a pointer at `omni_file_slides`, so "must-see" detection
+ *     turned into a pointer at `vision_file_slides`, so "must-see" detection
  *     stays model-decided with zero extra protocol.
  *
- *   omni_file_slides   (flow B, experimental)
+ *   vision_file_slides   (flow B, experimental)
  *     The load-bearing visuals themselves — key frames / key pages —
  *     extracted locally (ffmpeg / pdftoppm) and returned as image blocks.
  *     Requires the session model to accept image input; degrades with a
  *     clear message otherwise. Flow A's answer still works without it.
  *
- *   omni_file_full_ingest  (context-resident files, Radiance-scoped)
+ *   vision_file_full_ingest  (context-resident files, Radiance-scoped)
  *     Puts the file itself into the session context once, instead of
  *     answering per question: for a file the user will ask many questions
  *     about, enquire re-reads it on every enquire, while ingest pays the
@@ -51,8 +51,8 @@
  *     goes anywhere else (other providers cannot receive video).
  *
  * Binary paths (ffmpeg, ffprobe, pdftoppm): resolved from, in order,
- *   1. `PI_OMNI_FFMPEG` / `PI_OMNI_FFPROBE` / `PI_OMNI_PDFTOPPM` env vars
- *   2. `omni-bin.ts` next to this file, or `~/.pi/agent/omni-bin.ts` — the
+ *   1. `PI_VISION_FFMPEG` / `PI_VISION_FFPROBE` / `PI_VISION_PDFTOPPM` env vars
+ *   2. `vision-bin.ts` next to this file, or `~/.pi/agent/vision-bin.ts` — the
  *      nix wiring generates the latter (outside the extensions directory:
  *      pi auto-loads every top-level *.ts there as an extension)
  *   3. PATH lookup (works when the binaries are on the session's PATH)
@@ -76,12 +76,12 @@ const execFileAsync = promisify(execFile);
 const DEFAULT_BASE_URL = "http://127.0.0.1:8092/v1";
 /** Refuse above this: the server body cap is 512 MiB and base64 adds ~33%. */
 const MAX_BODY_MIB = 400;
-/** Hard cap on returned image blocks from omni_file_slides. */
+/** Hard cap on returned image blocks from vision_file_slides. */
 const MAX_SLIDES = 6;
 /** exec timeout for local frame/page extraction. */
 const EXTRACT_TIMEOUT_MS = 60_000;
 
-/** Ingest limits for the context-resident path (omni_file_full_ingest). */
+/** Ingest limits for the context-resident path (vision_file_full_ingest). */
 const MAX_INGEST_PAGES = 12;
 const MAX_INGEST_TEXT_BYTES = 1024 * 1024;
 const INGEST_TEXT_EXTS: ReadonlySet<string> = new Set([
@@ -102,12 +102,12 @@ const KEY_INSTRUCTION =
 type BinName = "ffmpeg" | "ffprobe" | "pdftoppm";
 
 const ENV_OVERRIDES: Record<BinName, string> = {
-	ffmpeg: "PI_OMNI_FFMPEG",
-	ffprobe: "PI_OMNI_FFPROBE",
-	pdftoppm: "PI_OMNI_PDFTOPPM",
+	ffmpeg: "PI_VISION_FFMPEG",
+	ffprobe: "PI_VISION_FFPROBE",
+	pdftoppm: "PI_VISION_PDFTOPPM",
 };
 
-/** Constants from the nix-generated `omni-bin.ts`, if one is deployed. */
+/** Constants from the nix-generated `vision-bin.ts`, if one is deployed. */
 let generatedBins: Partial<Record<BinName, string>> = {};
 
 async function loadGeneratedBins(): Promise<void> {
@@ -117,8 +117,8 @@ async function loadGeneratedBins(): Promise<void> {
 	// (pi auto-loads every top-level *.ts under extensions/ as an extension,
 	// so the generated file must not live there).
 	const candidates = [
-		new URL("./omni-bin.ts", import.meta.url).href,
-		`file://${join(homedir(), ".pi", "agent", "omni-bin.ts")}`,
+		new URL("./vision-bin.ts", import.meta.url).href,
+		`file://${join(homedir(), ".pi", "agent", "vision-bin.ts")}`,
 	];
 	for (const href of candidates) {
 		try {
@@ -242,7 +242,7 @@ async function postChat(
 			status: 0,
 			message:
 				`cannot reach the local engine at ${baseUrl()} (${(err as Error).message}). ` +
-				"Is it running? Start it with `ai on qwen4` (or set PI_OMNI_BASE_URL).",
+				"Is it running? Start it with `ai on qwen4` (or set PI_VISION_BASE_URL).",
 		};
 	}
 	const body = await res.text();
@@ -270,7 +270,7 @@ async function postChat(
 }
 
 function baseUrl(): string {
-	return process.env.PI_OMNI_BASE_URL ?? DEFAULT_BASE_URL;
+	return process.env.PI_VISION_BASE_URL ?? DEFAULT_BASE_URL;
 }
 
 function filePart(filename: string, dataUrl: string, detail?: string): EnginePart {
@@ -308,7 +308,7 @@ const MOTION_MIME_RE = /^(video\/|image\/gif$)/;
  */
 const ingestStore = new Map<string, { filename: string; mime: string; b64: string; kind: "pdf" | "video" }>();
 
-const INGEST_MARKER_RE = /\[omni-ingest:([a-z0-9]+)\]/g;
+const INGEST_MARKER_RE = /\[vision-ingest:([a-z0-9]+)\]/g;
 
 function newIngestId(): string {
 	return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
@@ -363,8 +363,8 @@ export default async function (pi: ExtensionAPI) {
 	// --- flow A: understand the file, text answer back --------------------
 
 	pi.registerTool({
-		name: "omni_file_enquire",
-		label: "Omni File Enquire",
+		name: "vision_file_enquire",
+		label: "Vision File Enquire",
 		description: [
 			"Understand a file the built-in read tool cannot: video (mp4/webm/mov/mkv),",
 			"animated GIF, still image (png/jpeg/webp/bmp), PDF, or a text file.",
@@ -377,8 +377,8 @@ export default async function (pi: ExtensionAPI) {
 		].join("\n"),
 		promptSnippet: "understand video, GIF, PDF, or image files via the local multimodal engine",
 		promptGuidelines: [
-			"Use omni_file_enquire to understand video, animated GIF, still image, or PDF files — the built-in read tool only handles text and single still frames.",
-			"Use omni_file_slides after omni_file_enquire when specific frames or pages of a video/PDF need to be seen directly (its KEY line points at them).",
+			"Use vision_file_enquire to understand video, animated GIF, still image, or PDF files — the built-in read tool only handles text and single still frames.",
+			"Use vision_file_slides after vision_file_enquire when specific frames or pages of a video/PDF need to be seen directly (its KEY line points at them).",
 		],
 		parameters: Type.Object({
 			path: Type.String({ description: "Path to the file." }),
@@ -409,12 +409,12 @@ export default async function (pi: ExtensionAPI) {
 			try {
 				const stat = statSync(path);
 				if (!stat.isFile()) {
-					return { content: [{ type: "text", text: `omni_file_enquire: ${path} is not a regular file.` }], details: { path } };
+					return { content: [{ type: "text", text: `vision_file_enquire: ${path} is not a regular file.` }], details: { path } };
 				}
 				buf = readFileSync(path);
 			} catch (err) {
 				return {
-					content: [{ type: "text", text: `omni_file_enquire: cannot read ${path}: ${(err as Error).message}` }],
+					content: [{ type: "text", text: `vision_file_enquire: cannot read ${path}: ${(err as Error).message}` }],
 					details: { path },
 				};
 			}
@@ -433,7 +433,7 @@ export default async function (pi: ExtensionAPI) {
 					content: [
 						{
 							type: "text",
-							text: `omni_file_enquire: ${filename} is too large to inline (base64 would exceed ${MAX_BODY_MIB} MiB; the server body cap is 512 MiB).`,
+							text: `vision_file_enquire: ${filename} is too large to inline (base64 would exceed ${MAX_BODY_MIB} MiB; the server body cap is 512 MiB).`,
 						},
 					],
 					details: { path, mime, route },
@@ -484,7 +484,7 @@ export default async function (pi: ExtensionAPI) {
 					content: [
 						{
 							type: "text",
-							text: `omni_file_enquire: engine refused ${filename} (${mime}): ${result.message}`,
+							text: `vision_file_enquire: engine refused ${filename} (${mime}): ${result.message}`,
 						},
 					],
 					details: { path, mime, route, status: result.status },
@@ -500,7 +500,7 @@ export default async function (pi: ExtensionAPI) {
 				keys = stripped.keys;
 			}
 			if (keys) {
-				text += `\n\n[Load-bearing visuals at ${keys} — call omni_file_slides with at:"${keys}" to see them.]`;
+				text += `\n\n[Load-bearing visuals at ${keys} — call vision_file_slides with at:"${keys}" to see them.]`;
 			}
 
 			return {
@@ -520,16 +520,16 @@ export default async function (pi: ExtensionAPI) {
 	// --- flow B: the visuals themselves -----------------------------------
 
 	pi.registerTool({
-		name: "omni_file_slides",
-		label: "Omni File Slides",
+		name: "vision_file_slides",
+		label: "Vision File Slides",
 		description: [
 			"Return the actual frames or pages of a video/GIF/PDF as images, so the",
-			"session can see them directly. Use after omni_file_enquire: its KEY",
+			"session can see them directly. Use after vision_file_enquire: its KEY",
 			"line names the load-bearing moments/pages. Extract locally with ffmpeg",
 			"(video/GIF, at source resolution) or pdftoppm (PDF, 96 dpi ≈ print",
 			"size); at most 6 images. Pass maxPx to cap the longest side when the",
 			"resident token cost matters (vision tokens scale with pixels).",
-			"Requires the session model to accept image input; omni_file_enquire's",
+			"Requires the session model to accept image input; vision_file_enquire's",
 			"text answer works without it.",
 		].join("\n"),
 		promptSnippet: "extract key frames/pages from a video or PDF as images",
@@ -562,8 +562,8 @@ export default async function (pi: ExtensionAPI) {
 					content: [
 						{
 							type: "text",
-							text: `omni_file_slides: the session model (${ctx.model?.id ?? "unknown"}) cannot see images. ` +
-								"Use omni_file_enquire instead — its text answer works without image input.",
+							text: `vision_file_slides: the session model (${ctx.model?.id ?? "unknown"}) cannot see images. ` +
+								"Use vision_file_enquire instead — its text answer works without image input.",
 						},
 					],
 					details: { path: params.path, gated: true },
@@ -577,7 +577,7 @@ export default async function (pi: ExtensionAPI) {
 				buf = readFileSync(path);
 			} catch (err) {
 				return {
-					content: [{ type: "text", text: `omni_file_slides: cannot read ${path}: ${(err as Error).message}` }],
+					content: [{ type: "text", text: `vision_file_slides: cannot read ${path}: ${(err as Error).message}` }],
 					details: { path },
 					isError: true,
 				};
@@ -585,7 +585,7 @@ export default async function (pi: ExtensionAPI) {
 			const mime = sniffMime(path, buf.subarray(0, 16));
 			const route = routeFor(mime);
 			const filename = basename(path);
-			const tmp = mkdtempSync(join(tmpdir(), "omni-slides-"));
+			const tmp = mkdtempSync(join(tmpdir(), "vision-slides-"));
 
 			try {
 				// Still image: passthrough (rarely useful; allowed for symmetry).
@@ -629,7 +629,7 @@ export default async function (pi: ExtensionAPI) {
 						const duration = await probeDuration(path);
 						if (duration === undefined) {
 							return {
-								content: [{ type: "text", text: `omni_file_slides: cannot determine duration of ${filename}; pass explicit timestamps via \`at\`.` }],
+								content: [{ type: "text", text: `vision_file_slides: cannot determine duration of ${filename}; pass explicit timestamps via \`at\`.` }],
 								details: { path, mime, route },
 								isError: true,
 							};
@@ -655,7 +655,7 @@ export default async function (pi: ExtensionAPI) {
 						: await evenlySpacedPages(path, count);
 					if (pages.length === 0) {
 						return {
-							content: [{ type: "text", text: `omni_file_slides: no valid pages parsed for ${filename}.` }],
+							content: [{ type: "text", text: `vision_file_slides: no valid pages parsed for ${filename}.` }],
 							details: { path, mime, route },
 							isError: true,
 						};
@@ -685,7 +685,7 @@ export default async function (pi: ExtensionAPI) {
 				} else {
 					return {
 						content: [
-							{ type: "text", text: `omni_file_slides: ${filename} (${mime}) is not a video, GIF, or PDF — nothing to extract. Use omni_file_enquire to ask about it.` },
+							{ type: "text", text: `vision_file_slides: ${filename} (${mime}) is not a video, GIF, or PDF — nothing to extract. Use vision_file_enquire to ask about it.` },
 						],
 						details: { path, mime, route },
 						isError: true,
@@ -709,7 +709,7 @@ export default async function (pi: ExtensionAPI) {
 
 				if (images.length === 0) {
 					return {
-						content: [{ type: "text", text: `omni_file_slides: extraction produced no images for ${filename}.` }],
+						content: [{ type: "text", text: `vision_file_slides: extraction produced no images for ${filename}.` }],
 						details: { path, mime, route },
 						isError: true,
 					};
@@ -726,7 +726,7 @@ export default async function (pi: ExtensionAPI) {
 			} catch (err) {
 				return {
 					content: [
-						{ type: "text", text: `omni_file_slides: extraction failed for ${filename}: ${(err as Error).message}` },
+						{ type: "text", text: `vision_file_slides: extraction failed for ${filename}: ${(err as Error).message}` },
 					],
 					details: { path, mime, route },
 					isError: true,
@@ -740,18 +740,18 @@ export default async function (pi: ExtensionAPI) {
 	// --- context-resident media: ingest once, ask many ---------------------
 
 	pi.registerTool({
-		name: "omni_file_full_ingest",
-		label: "Omni File Full Ingest",
+		name: "vision_file_full_ingest",
+		label: "Vision File Full Ingest",
 		description: [
 			"Fully load a file into the current session context, once: video,",
 			"animated GIF (transcoded to MP4; single-frame GIFs become still",
 			"images), still image, PDF, or text/code file. Use this when the user",
 			"plans to ask several questions about the same file:",
-			'omni_file_enquire has to'
+			'vision_file_enquire has to'
 			+ " \"read\" the file again on every enquire, while ingest is a one-time "
 			+ "action — but it costs context: the file is re-sent with every "
 			+ "request from now on. For a single question, prefer "
-			+ "omni_file_enquire.",
+			+ "vision_file_enquire.",
 			"Video/GIF motion is only preserved on the local Radiance engine "
 			+ "(port 8092); requests to other providers replace the clip with a "
 			+ "text explanation instead of attaching it. Text/code files inline "
@@ -764,7 +764,7 @@ export default async function (pi: ExtensionAPI) {
 		].join("\n"),
 		promptSnippet: "load a video/GIF/image/PDF/text file into the session context once, for repeated questions about it",
 		promptGuidelines: [
-			"Use omni_file_full_ingest only when the user will ask multiple questions about the same video/GIF/image: it loads the file into context permanently (re-sent every turn), while omni_file_enquire re-reads the file per question at no lasting context cost.",
+			"Use vision_file_full_ingest only when the user will ask multiple questions about the same video/GIF/image: it loads the file into context permanently (re-sent every turn), while vision_file_enquire re-reads the file per question at no lasting context cost.",
 			"PDF ingest includes both text and page images by default, so visual questions (layout, figures) are covered; pass textOnly only when the resident cost matters and the questions are purely textual.",
 		],
 		parameters: Type.Object({
@@ -783,12 +783,12 @@ export default async function (pi: ExtensionAPI) {
 			try {
 				const stat = statSync(path);
 				if (!stat.isFile()) {
-					return { content: [{ type: "text", text: `omni_file_full_ingest: ${path} is not a regular file.` }], details: { path } };
+					return { content: [{ type: "text", text: `vision_file_full_ingest: ${path} is not a regular file.` }], details: { path } };
 				}
 				buf = readFileSync(path);
 			} catch (err) {
 				return {
-					content: [{ type: "text", text: `omni_file_full_ingest: cannot read ${path}: ${(err as Error).message}` }],
+					content: [{ type: "text", text: `vision_file_full_ingest: cannot read ${path}: ${(err as Error).message}` }],
 					details: { path },
 				};
 			}
@@ -807,7 +807,7 @@ export default async function (pi: ExtensionAPI) {
 				const native = radiance;
 				if (textOnly && !native) {
 					return {
-						content: [{ type: "text", text: `omni_file_full_ingest: text-only PDF ingest requires the local Radiance engine; this session's model is ${providerLabel(ctx)}. Ingesting page images instead (works on any image-capable provider).` }],
+						content: [{ type: "text", text: `vision_file_full_ingest: text-only PDF ingest requires the local Radiance engine; this session's model is ${providerLabel(ctx)}. Ingesting page images instead (works on any image-capable provider).` }],
 						details: { path, mime },
 					};
 				}
@@ -816,7 +816,7 @@ export default async function (pi: ExtensionAPI) {
 					const b64 = buf.toString("base64");
 					if (b64.length > MAX_BODY_MIB * 1024 * 1024) {
 						return {
-							content: [{ type: "text", text: `omni_file_full_ingest: ${name} is too large for native ingest (base64 would exceed ${MAX_BODY_MIB} MiB).` }],
+							content: [{ type: "text", text: `vision_file_full_ingest: ${name} is too large for native ingest (base64 would exceed ${MAX_BODY_MIB} MiB).` }],
 							details: { path, mime },
 							isError: true,
 						};
@@ -832,7 +832,7 @@ export default async function (pi: ExtensionAPI) {
 								? "Text only: no layout, figures, or other visual information is available — re-ingest without textOnly for the visual channel. "
 								: "Page images are included below, so layout and figures are covered. ") +
 							"The native bytes live in the extension's memory, not in context tokens; a pi restart drops them (re-ingest if needed). " +
-							`[omni-ingest:${id}]`,
+							`[vision-ingest:${id}]`,
 					});
 					if (textOnly) {
 						return { content, details: { path, mime, textOnly: true, id } };
@@ -843,7 +843,7 @@ export default async function (pi: ExtensionAPI) {
 					rendered = await renderPdfPages(path, MAX_INGEST_PAGES);
 				} catch (err) {
 					return {
-						content: [{ type: "text", text: `omni_file_full_ingest: cannot render ${name}: ${(err as Error).message}` }],
+						content: [{ type: "text", text: `vision_file_full_ingest: cannot render ${name}: ${(err as Error).message}` }],
 						details: { path, mime },
 						isError: true,
 					};
@@ -851,7 +851,7 @@ export default async function (pi: ExtensionAPI) {
 				const totalBytes = rendered.pages.reduce((n, p) => n + p.length, 0);
 				if (totalBytes > MAX_BODY_MIB * 1024 * 1024) {
 					return {
-						content: [{ type: "text", text: `omni_file_full_ingest: ${name} pages are too large to inline (${(totalBytes / 1048576).toFixed(1)} MiB rendered).` }],
+						content: [{ type: "text", text: `vision_file_full_ingest: ${name} pages are too large to inline (${(totalBytes / 1048576).toFixed(1)} MiB rendered).` }],
 						details: { path, mime },
 						isError: true,
 					};
@@ -860,7 +860,7 @@ export default async function (pi: ExtensionAPI) {
 				content.push({
 					type: "text",
 					text:
-						`Rendered ${rendered.pages.length} of ${rendered.total} pages to images (100 dpi)${truncated ? ` — pages beyond ${MAX_INGEST_PAGES} were dropped; use omni_file_enquire to reach them` : ""}. ` +
+						`Rendered ${rendered.pages.length} of ${rendered.total} pages to images (100 dpi)${truncated ? ` — pages beyond ${MAX_INGEST_PAGES} were dropped; use vision_file_enquire to reach them` : ""}. ` +
 						"Re-sent with every request from now on; works on any image-capable provider.",
 				});
 				for (const [i, page] of rendered.pages.entries()) {
@@ -874,7 +874,7 @@ export default async function (pi: ExtensionAPI) {
 			if (!mime.startsWith("video/") && mime !== "image/gif" && looksTextual(path, buf) && !EXT_MIME[extname(path).toLowerCase().replace(/^\./, "")]) {
 				if (buf.length > MAX_INGEST_TEXT_BYTES) {
 					return {
-						content: [{ type: "text", text: `omni_file_full_ingest: ${name} is too large to ingest as text (>${MAX_INGEST_TEXT_BYTES / 1048576} MiB); use the built-in read instead.` }],
+						content: [{ type: "text", text: `vision_file_full_ingest: ${name} is too large to ingest as text (>${MAX_INGEST_TEXT_BYTES / 1048576} MiB); use the built-in read instead.` }],
 						details: { path, mime },
 						isError: true,
 					};
@@ -893,7 +893,7 @@ export default async function (pi: ExtensionAPI) {
 				const b64 = buf.toString("base64");
 				if (b64.length > MAX_BODY_MIB * 1024 * 1024) {
 					return {
-						content: [{ type: "text", text: `omni_file_full_ingest: ${name} is too large to inline (base64 would exceed ${MAX_BODY_MIB} MiB).` }],
+						content: [{ type: "text", text: `vision_file_full_ingest: ${name} is too large to inline (base64 would exceed ${MAX_BODY_MIB} MiB).` }],
 						details: { path, mime },
 						isError: true,
 					};
@@ -952,7 +952,7 @@ export default async function (pi: ExtensionAPI) {
 						{
 							type: "text",
 							text:
-								`omni_file_full_ingest: ${name} (${mime}) is not ingestible. ` +
+								`vision_file_full_ingest: ${name} (${mime}) is not ingestible. ` +
 								"Ingestible: video, GIF, still images, PDFs (native or page images), and text/code files.",
 						},
 					],
@@ -964,7 +964,7 @@ export default async function (pi: ExtensionAPI) {
 			const b64 = payload.toString("base64");
 			if (b64.length > MAX_BODY_MIB * 1024 * 1024) {
 				return {
-					content: [{ type: "text", text: `omni_file_full_ingest: ${name} is too large to ingest (base64 would exceed ${MAX_BODY_MIB} MiB).` }],
+					content: [{ type: "text", text: `vision_file_full_ingest: ${name} is too large to ingest (base64 would exceed ${MAX_BODY_MIB} MiB).` }],
 					details: { path, mime },
 					isError: true,
 				};
@@ -976,9 +976,9 @@ export default async function (pi: ExtensionAPI) {
 			const header =
 				`Ingested ${name}${transcoded ? ` (GIF transcoded to MP4, ${sizeMiB} MiB — was ${(buf.length / (1024 * 1024)).toFixed(1)} MiB)` : ` (${payloadMime}, ${sizeMiB} MiB)`} into the session context. ` +
 				"The clip is attached on Radiance requests (as video, motion preserved) and replaced by a placeholder on other providers. " +
-				`This session's model is ${providerLabel(ctx)}${radiance ? " (Radiance — motion preserved)." : " — NOT Radiance: video/GIF motion will NOT reach it; use omni_file_enquire for understanding here."} ` +
+				`This session's model is ${providerLabel(ctx)}${radiance ? " (Radiance — motion preserved)." : " — NOT Radiance: video/GIF motion will NOT reach it; use vision_file_enquire for understanding here."} ` +
 				"The bytes live in the extension's memory, not in context tokens or the session file; a pi restart drops them (re-ingest if needed). " +
-				`[omni-ingest:${id}]`;
+				`[vision-ingest:${id}]`;
 
 			return {
 				content: [{ type: "text", text: header }],
@@ -997,7 +997,7 @@ export default async function (pi: ExtensionAPI) {
 	//    on any other provider it would be rejected or misread, so it
 	//    becomes a text placeholder instead.
 	// 2. Ingested motion media and native PDFs leave only an
-	//    `[omni-ingest:<id>]` marker in context; the bytes live in the
+	//    `[vision-ingest:<id>]` marker in context; the bytes live in the
 	//    extension's memory. On Radiance the marker is swapped for a
 	//    `video_url` part (motion) or a `file` part (documents); elsewhere
 	//    it becomes an explanatory placeholder. Because the injection is
@@ -1034,13 +1034,13 @@ export default async function (pi: ExtensionAPI) {
 					return "";
 				}
 				if (radiance) {
-					return "[omni-ingest: data unavailable — pi restarted since ingest; re-ingest with omni_file_full_ingest if it is still needed]";
+					return "[vision-ingest: data unavailable — pi restarted since ingest; re-ingest with vision_file_full_ingest if it is still needed]";
 				}
 				return rec?.kind === "video"
 					? `[An ingested video/GIF was omitted from this request: ${label} cannot receive video. ` +
-						`The clip stays in the session for Radiance-served models; use omni_file_enquire for a text description of it here.]`
+						`The clip stays in the session for Radiance-served models; use vision_file_enquire for a text description of it here.]`
 					: `[An ingested PDF was omitted from this request: ${label} cannot receive native files. ` +
-						`Use omni_file_enquire for a text description of it here.]`;
+						`Use vision_file_enquire for a text description of it here.]`;
 			};
 			if (typeof content === "string") {
 				INGEST_MARKER_RE.lastIndex = 0;
@@ -1052,7 +1052,7 @@ export default async function (pi: ExtensionAPI) {
 			} else if (Array.isArray(content)) {
 				for (let i = 0; i < content.length; i++) {
 					const part = content[i] as { type?: string; text?: string; image_url?: { url?: string } } | null;
-					if (part?.type === "text" && typeof part.text === "string" && part.text.includes("[omni-ingest:")) {
+					if (part?.type === "text" && typeof part.text === "string" && part.text.includes("[vision-ingest:")) {
 						INGEST_MARKER_RE.lastIndex = 0;
 						const replaced = part.text.replace(INGEST_MARKER_RE, (_m, id: string) => markerNote(id));
 						if (replaced !== part.text) {
@@ -1073,7 +1073,7 @@ export default async function (pi: ExtensionAPI) {
 							type: "text",
 							text:
 								`[An ingested ${declared} file was omitted from this request: ${label} cannot receive video. ` +
-									"The clip stays in the session for Radiance-served models; use omni_file_enquire for a text description of it here.]",
+									"The clip stays in the session for Radiance-served models; use vision_file_enquire for a text description of it here.]",
 						};
 					}
 				}
@@ -1105,7 +1105,7 @@ async function gifToMp4(path: string): Promise<Buffer | undefined> {
 	let dir: string | undefined;
 	try {
 		const ffmpeg = await bin("ffmpeg");
-		dir = mkdtempSync(join(tmpdir(), "omni-ingest-"));
+		dir = mkdtempSync(join(tmpdir(), "vision-ingest-"));
 		const out = join(dir, "clip.mp4");
 		await execFileAsync(ffmpeg, [
 			"-i", path,
@@ -1128,7 +1128,7 @@ async function renderPdfPages(
 	maxPages: number,
 ): Promise<{ pages: Buffer[]; total: number }> {
 	const pdftoppm = await bin("pdftoppm");
-	const dir = mkdtempSync(join(tmpdir(), "omni-pages-"));
+	const dir = mkdtempSync(join(tmpdir(), "vision-pages-"));
 	try {
 		// pdfinfo lives next to pdftoppm in poppler-utils.
 		const pdfinfo = pdftoppm.replace(/pdftoppm$/, "pdfinfo");
@@ -1187,7 +1187,7 @@ async function gifFirstFramePng(path: string): Promise<Buffer | undefined> {
 	let dir: string | undefined;
 	try {
 		const ffmpeg = await bin("ffmpeg");
-		dir = mkdtempSync(join(tmpdir(), "omni-ingest-"));
+		dir = mkdtempSync(join(tmpdir(), "vision-ingest-"));
 		const out = join(dir, "still.png");
 		await execFileAsync(ffmpeg, ["-i", path, "-frames:v", "1", "-y", out], { timeout: EXTRACT_TIMEOUT_MS });
 		return readFileSync(out);

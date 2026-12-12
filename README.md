@@ -1,19 +1,21 @@
-# pi-omni-reader
+# pi-radiance-vision
 
 A pi extension that lets a pi session understand files the built-in `read`
 tool cannot: **video, animated GIF, still images, PDFs, and text files** —
 routed to the local Radiance engine (port 8092), with the engine's text
-understanding returned into the session. An experimental second tool returns
-the load-bearing frames/pages themselves as image blocks.
+understanding returned into the session. Two further tools return the
+load-bearing frames/pages themselves as image blocks, and put a file
+into the session context for repeated questions.
 
-Moved out of the nixos_config repo (its plan lived at `plans/omni-reader.md`)
-so the extension can be developed and tested standalone.
+Moved out of the nixos_config repo (its plan lived at `plans/omni-reader.md`,
+before the project was renamed) so the extension can be developed and
+tested standalone.
 
 ## Files
 
 | File | What |
 | --- | --- |
-| `extensions/omni-reader.ts` | The extension: `omni_file_enquire` (flow A), `omni_file_slides` (flow B; source-resolution frames/pages by default, optional `maxPx` longest-side cap), `omni_file_full_ingest` (context-resident media + provider-boundary rewrite). |
+| `extensions/vision-reader.ts` | The extension: `vision_file_enquire` (flow A), `vision_file_slides` (flow B; source-resolution frames/pages by default, optional `maxPx` longest-side cap), `vision_file_full_ingest` (context-resident media + provider-boundary rewrite). |
 | `PLAN.md` | Original design plan, evidence, and the implementation checklist (server-side items included). |
 | `radiance-video-findings.md` | Measurements this is built on: `video_url` vs `image_url`, token/latency anatomy, `reasoning_effort`. |
 
@@ -21,33 +23,33 @@ so the extension can be developed and tested standalone.
 
 ```sh
 ai on qwen4                                  # start the engine (in another shell/session)
-pi -e ~/temp/pi-omni-reader/extensions/omni-reader.ts
+pi -e ~/temp/pi-radiance-vision/extensions/vision-reader.ts
 ```
 
-Then ask the session to `omni_file_enquire` a file. Base URL defaults to
-`http://127.0.0.1:8092/v1`; override with `PI_OMNI_BASE_URL`.
+Then ask the session to `vision_file_enquire` a file. Base URL defaults to
+`http://127.0.0.1:8092/v1`; override with `PI_VISION_BASE_URL`.
 
-Binary paths for `omni_file_slides` (ffmpeg / ffprobe / pdftoppm) resolve
-from: `PI_OMNI_FFMPEG` / `PI_OMNI_FFPROBE` / `PI_OMNI_PDFTOPPM` env vars →
-an `omni-bin.ts` next to the extension (or in `~/.pi/agent/extensions/`) →
+Binary paths for `vision_file_slides` (ffmpeg / ffprobe / pdftoppm) resolve
+from: `PI_VISION_FFMPEG` / `PI_VISION_FFPROBE` / `PI_VISION_PDFTOPPM` env vars →
+an `vision-bin.ts` next to the extension (or in `~/.pi/agent/extensions/`) →
 PATH lookup.
 
 ## Wiring into nixos_config
 
 Done (2026-12-12, commit in nixos_config `home/pi.nix`): out-of-store
-symlink `~/.pi/agent/extensions/omni-reader.ts` → this repo (edits picked up
-by `/reload`, no rebuild), generated `~/.pi/agent/omni-bin.ts` (ffmpeg /
+symlink `~/.pi/agent/extensions/vision-reader.ts` → this repo (edits picked up
+by `/reload`, no rebuild), generated `~/.pi/agent/vision-bin.ts` (ffmpeg /
 ffprobe / pdftoppm store paths; deliberately *outside* the extensions
 directory — pi auto-loads every top-level `*.ts` there as an extension),
 `pkgs.ffmpeg` + `pkgs.poppler-utils` in `home.packages`.
 
 ### Extension side (`home/pi.nix`)
 
-- Generate `~/.pi/agent/omni-bin.ts` (NOT under `extensions/` — pi loads
+- Generate `~/.pi/agent/vision-bin.ts` (NOT under `extensions/` — pi loads
   every top-level `*.ts` there as an extension) via `home.file … .text`:
 
   ```nix
-  "omni-bin.ts".text = ''
+  "vision-bin.ts".text = ''
     export default {
       ffmpeg: "${pkgs.ffmpeg}/bin/ffmpeg",
       ffprobe: "${pkgs.ffmpeg}/bin/ffprobe",
@@ -56,7 +58,7 @@ directory — pi auto-loads every top-level `*.ts` there as an extension),
   '';
   ```
 
-  (The extension probes `~/.pi/agent/omni-bin.ts` as well as the directory
+  (The extension probes `~/.pi/agent/vision-bin.ts` as well as the directory
   next to itself, so the symlink-to-repo layout works.)
 - Add `pkgs.ffmpeg` and `pkgs.poppler-utils` to `home.packages`.
 
@@ -70,13 +72,13 @@ test, token/latency notes) is still open — see `PLAN.md`.
 ## Status
 
 - [x] Extension implemented (flow A + flow B + full ingest)
-- [x] nixos_config wiring (`home/pi.nix`: symlink, omni-bin.ts, packages)
+- [x] nixos_config wiring (`home/pi.nix`: symlink, vision-bin.ts, packages)
 - [x] Server side: pdfium + `documents: true` (verified present in config/store)
 - [ ] Smoke tests against the live engine (see `PLAN.md` checklist)
 
 ## The ingest tier (native-ish video, Radiance-scoped)
 
-`omni_file_full_ingest` puts the file itself into the session context once —
+`vision_file_full_ingest` puts the file itself into the session context once —
 for a file the user will ask many questions about, enquire re-reads it per
 question, while ingest pays the cost once and keeps it resident:
 
