@@ -297,6 +297,21 @@ function stripKeyTrailer(text: string): { text: string; keys: string | null } {
 /** MIMEs that must reach the engine as `video_url`, not `image_url`. */
 const MOTION_MIME_RE = /^(video\/|image\/gif$)/;
 
+/**
+ * In-memory store for natively-ingested documents. The base64 never
+ * enters the conversation as tokens — only a small marker does — and the
+ * provider-boundary rewriter swaps the marker for a real `file` part when
+ * the request goes to Radiance. Lost on pi restart: the marker then
+ * degrades to an explanatory note instead of failing the request.
+ */
+const ingestStore = new Map<string, { filename: string; mime: string; b64: string }>();
+
+const INGEST_MARKER_RE = /\[omni-ingest:([a-z0-9]+)\]/g;
+
+function newIngestId(): string {
+	return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+}
+
 function modelEndpointUrl(ctx: unknown): string | undefined {
 	const model = (ctx as { model?: { baseUrl?: unknown; provider?: unknown } } | undefined)?.model;
 	if (typeof model?.baseUrl === "string") return model.baseUrl;
@@ -704,8 +719,11 @@ export default async function (pi: ExtensionAPI) {
 			+ "omni_file_enquire.",
 			"Video/GIF motion is only preserved on the local Radiance engine "
 			+ "(port 8092); requests to other providers replace the clip with a "
-			+ "text explanation instead of attaching it. PDF pages (capped), "
-			+ "still images, and text work on any provider.",
+			+ "text explanation instead of attaching it. PDFs ingest natively on "
+			+ "Radiance (pdfium text extraction, all pages, no rendering — "
+			+ "mode 'native'); elsewhere they render to page images (mode "
+			+ "'images', capped), which works on any image-capable provider. "
+			+ "Text/code files inline as text.",
 		].join("\n"),
 		promptSnippet: "load a video/GIF/image/PDF/text file into the session context once, for repeated questions about it",
 		promptGuidelines: [
@@ -713,6 +731,12 @@ export default async function (pi: ExtensionAPI) {
 		],
 		parameters: Type.Object({
 			path: Type.String({ description: "Path to the file to ingest (video, GIF, image, PDF, or text)." }),
+			mode: Type.Optional(
+				StringEnum(["auto", "native", "images"] as const, {
+					description:
+						"PDF only. 'native' attaches the PDF itself (Radiance document path: pdfium text extraction, all pages, no rendering). 'images' renders pages to images (works on any image-capable provider). 'auto' (default): native on Radiance, images elsewhere.",
+				}),
+			),
 		}),
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -735,8 +759,45 @@ export default async function (pi: ExtensionAPI) {
 			const radiance = isRadianceCtx(ctx);
 			const name = basename(path);
 
-			// --- PDF: render pages to images ---------------------------------
+			// --- PDF: native file part on Radiance, page images elsewhere ----
 			if (mime === "application/pdf") {
+				const requested = params.mode ?? "auto";
+				// auto: native on Radiance (the engine's document path), page
+				// images elsewhere (works on any image-capable provider).
+				const mode = requested === "auto" ? (radiance ? "native" : "images") : requested;
+				if (mode === "native" && !radiance) {
+					return {
+						content: [{ type: "text", text: `omni_file_full_ingest: native PDF ingest requires the local Radiance engine; this session's model is ${providerLabel(ctx)}. Use mode "images" (works on any image-capable provider) or omni_file_enquire.` }],
+						details: { path, mime, mode: "native" },
+						isError: true,
+					};
+				}
+				if (mode !== "images") {
+					const b64 = buf.toString("base64");
+					if (b64.length > MAX_BODY_MIB * 1024 * 1024) {
+						return {
+							content: [{ type: "text", text: `omni_file_full_ingest: ${name} is too large for native ingest (base64 would exceed ${MAX_BODY_MIB} MiB).` }],
+							details: { path, mime },
+							isError: true,
+						};
+					}
+					const id = newIngestId();
+					ingestStore.set(id, { filename: name, mime: "application/pdf", b64 });
+					return {
+						content: [
+							{
+								type: "text",
+								text:
+									`Ingested ${name} (${(buf.length / 1048576).toFixed(1)} MiB) natively into the session context. ` +
+									"On Radiance requests it is attached as the document itself (pdfium text extraction, all pages, no rendering, no page cap); " +
+									`on other providers it is replaced by a placeholder (this session's model is ${providerLabel(ctx)}${radiance ? " — Radiance, native document path" : ""}). ` +
+									"The bytes live in the extension's memory, not in context tokens; a pi restart drops them (re-ingest if needed). " +
+									`[omni-ingest:${id}]`,
+							},
+						],
+						details: { path, mime, mode: "native", id },
+					};
+				}
 				let rendered: { pages: Buffer[]; total: number };
 				try {
 					rendered = await renderPdfPages(path, MAX_INGEST_PAGES);
@@ -853,45 +914,95 @@ export default async function (pi: ExtensionAPI) {
 
 	// --- provider-boundary rewrite for ingested media ----------------------
 	//
-	// Ingested video/GIF sits in the session as an ImageContent block with a
-	// video MIME, which pi serializes as an `image_url` data URL. On Radiance
-	// that must become a `video_url` part (the motion path); on any other
-	// provider it would be rejected or misread, so it becomes a text
-	// placeholder instead. Scoped to the openai-completions shape
-	// (`messages[].content[].image_url.url`); other API shapes pass through
-	// untouched and pi's own handling applies.
+	// Two mechanisms, both scoped to the openai-completions payload shape:
+	//
+	// 1. Ingested video/GIF sits in the session as an ImageContent block
+	//    with a video MIME, which pi serializes as an `image_url` data URL.
+	//    On Radiance that must become a `video_url` part (the motion path);
+	//    on any other provider it would be rejected or misread, so it
+	//    becomes a text placeholder instead.
+	// 2. Natively-ingested PDFs leave only an `[omni-ingest:<id>]` marker in
+	//    context; the bytes live in the extension's memory. On Radiance the
+	//    marker is replaced by a `file` part (the engine's native document
+	//    path); elsewhere it becomes an explanatory placeholder. Because the
+	//    injection is deterministic from history, the prefix cache stays
+	//    stable across requests.
 	pi.on("before_provider_request", (event, ctx) => {
 		const payload = event.payload as
-			| { messages?: Array<{ content?: unknown }> }
+			| { messages?: Array<{ role?: string; content?: unknown }> }
 			| undefined;
 		const messages = payload?.messages;
 		if (!Array.isArray(messages)) return;
 		const radiance = isRadianceCtx(ctx);
 		const label = providerLabel(ctx);
 		let changed = false;
+		const out: Array<{ role?: string; content?: unknown }> = [];
 		for (const msg of messages) {
 			const content = msg?.content;
-			if (!Array.isArray(content)) continue;
-			for (let i = 0; i < content.length; i++) {
-				const part = content[i] as { type?: string; image_url?: { url?: string } } | null;
-				const url = part?.type === "image_url" ? part.image_url?.url : undefined;
-				if (typeof url !== "string") continue;
-				const declared = /^data:([^;,]+)/.exec(url)?.[1];
-				if (!declared || !MOTION_MIME_RE.test(declared)) continue;
-				changed = true;
+			/** Parts to inject as a synthesized user message after this one. */
+			const inject: Array<Record<string, unknown>> = [];
+			const markerNote = (id: string): string => {
+				const rec = ingestStore.get(id);
+				if (radiance && rec) {
+					inject.push(
+						{ type: "text", text: `Ingested document (${rec.filename}) attached as the native file itself:` },
+						filePart(rec.filename, `data:${rec.mime};base64,${rec.b64}`),
+					);
+					return "";
+				}
 				if (radiance) {
-					content[i] = { type: "video_url", video_url: { url } };
-				} else {
-					content[i] = {
-						type: "text",
-						text:
-							`[An ingested ${declared} file was omitted from this request: ${label} cannot receive video. ` +
-								"The clip stays in the session for Radiance-served models; use omni_file_enquire for a text description of it here.]",
-					};
+					return "[omni-ingest: document data unavailable — pi restarted since ingest; re-ingest with omni_file_full_ingest if the document is still needed]";
+				}
+				return (
+					`[An ingested PDF was omitted from this request: ${label} cannot receive native files. ` +
+					"Use omni_file_enquire for a text description of it here.]"
+				);
+			};
+			if (typeof content === "string") {
+				INGEST_MARKER_RE.lastIndex = 0;
+				const replaced = content.replace(INGEST_MARKER_RE, (_m, id: string) => markerNote(id));
+				if (replaced !== content) {
+					changed = true;
+					msg.content = replaced;
+				}
+			} else if (Array.isArray(content)) {
+				for (let i = 0; i < content.length; i++) {
+					const part = content[i] as { type?: string; text?: string; image_url?: { url?: string } } | null;
+					if (part?.type === "text" && typeof part.text === "string" && part.text.includes("[omni-ingest:")) {
+						INGEST_MARKER_RE.lastIndex = 0;
+						const replaced = part.text.replace(INGEST_MARKER_RE, (_m, id: string) => markerNote(id));
+						if (replaced !== part.text) {
+							changed = true;
+							part.text = replaced;
+						}
+						continue;
+					}
+					const url = part?.type === "image_url" ? part.image_url?.url : undefined;
+					if (typeof url !== "string") continue;
+					const declared = /^data:([^;,]+)/.exec(url)?.[1];
+					if (!declared || !MOTION_MIME_RE.test(declared)) continue;
+					changed = true;
+					if (radiance) {
+						content[i] = { type: "video_url", video_url: { url } };
+					} else {
+						content[i] = {
+							type: "text",
+							text:
+								`[An ingested ${declared} file was omitted from this request: ${label} cannot receive video. ` +
+									"The clip stays in the session for Radiance-served models; use omni_file_enquire for a text description of it here.]",
+						};
+					}
 				}
 			}
+			out.push(msg);
+			if (inject.length > 0) {
+				out.push({ role: "user", content: inject });
+			}
 		}
-		if (changed) return payload;
+		if (changed) {
+			payload.messages = out;
+			return payload;
+		}
 	});
 }
 

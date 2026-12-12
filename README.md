@@ -83,8 +83,13 @@ question, while ingest pays the cost once and keeps it resident:
 - **video** rides as-is;
 - **GIFs are transcoded to MP4** (ffmpeg), so they ride the verified video
   route end to end — and shrink (a 3.4 MiB GIF became 0.2 MiB);
-- **PDFs are rendered to page images** (pdftoppm, 100 dpi, first 12 pages),
-  which works on any image-capable provider;
+- **PDFs ingest natively on Radiance**: the bytes stay in the extension's
+  memory, only a small marker rides in context, and the provider-boundary
+  rewriter swaps the marker for a real `file` part on Radiance requests —
+  pdfium text extraction, all pages, no rendering, no page cap. Elsewhere
+  (or `mode: "images"`) pages render to PNGs (pdftoppm, 100 dpi, first 12
+  pages), which works on any image-capable provider. A pi restart drops the
+  in-memory bytes; the marker then degrades to an explanatory note.
 - **text/code files** inline as text;
 - **stills** ride as-is.
 
@@ -103,7 +108,10 @@ image-capable provider; text works everywhere.
 Verified against the live engine: Radiance receives a GIF on the `video_url`
 path and describes the *moving* clip ("a screaming marmot with text 'Mods!'")
 — so the motion path works once the rewrite fires; the ingest-time transcode
-removes any dependence on how GIFs survive pi's image pipeline.
+removes any dependence on how GIFs survive pi's image pipeline. The native
+PDF injection was verified end to end too: a tool message followed by a
+synthesized user message carrying the `file` part returns 200 with a correct
+answer about the document's contents.
 
 Known open questions for the live test: how pi serializes a video-MIME
 ImageContent (assumed `image_url` data URL), TUI rendering of the part, and
