@@ -1,16 +1,17 @@
 /**
- * vision-reader — pi tool that lets a session understand files the built-in
+ * vision-reader — pi tools that let a session understand files the built-in
  * `read` cannot: video, animated GIF, still images, PDFs, and text files.
  *
- * Everything is routed to the local Radiance engine (OpenAI-compatible
- * chat completions, default `http://127.0.0.1:8092/v1`, override with
- * `PI_VISION_BASE_URL`) and the engine's text understanding comes back into
- * the session as a tool result. The session model itself never needs image
- * input for that path — the engine does the seeing.
+ * Media understanding is routed to the local Radiance engine (OpenAI-
+ * compatible chat completions, default `http://127.0.0.1:8092/v1`, override
+ * with `PI_VISION_BASE_URL`); the engine's text understanding comes back
+ * into the session as a tool result. The session model itself never needs
+ * image input for that path — the engine does the seeing. Audio is not
+ * covered: the served model has no audio tower.
  *
- * Two tools:
+ * Three tools, in increasing order of what they put into the session:
  *
- *   vision_file_enquire  (flow A, the workhorse)
+ *   vision_file_enquire  (the workhorse)
  *     One round trip: file -> engine -> text answer. Routing is deliberately
  *     minimal — the extension separates *media* from *everything else* and
  *     lets the engine adjudicate the rest:
@@ -22,33 +23,38 @@
  *                                              routed as stills)
  *       image/png|jpeg|webp|bmp            -> `image_url` part
  *       everything else                    -> `file` part
- *     The engine does the real dispatch on the file path (PDF -> per-page
- *     text + picture via rad-pdf; whitelisted text -> text part; anything
- *     else -> its own "not served" error, surfaced verbatim here). Audio is
- *     never understood: the served model has no audio tower.
+ *     The engine does the real dispatch on the file path (PDF -> text via
+ *     pdfium; whitelisted text -> text part; anything else -> its own "not
+ *     served" error, surfaced verbatim here). For media, the prompt asks
+ *     the engine to end with a `KEY:` trailer naming the load-bearing
+ *     moments/pages; the trailer is parsed out and turned into a pointer at
+ *     `vision_file_slides`, so "must-see" detection stays model-decided.
  *
- *     For media, the prompt asks the engine to end with a `KEY:` trailer
- *     naming the load-bearing moments/pages; the trailer is parsed out and
- *     turned into a pointer at `vision_file_slides`, so "must-see" detection
- *     stays model-decided with zero extra protocol.
- *
- *   vision_file_slides   (flow B, experimental)
+ *   vision_file_slides
  *     The load-bearing visuals themselves — key frames / key pages —
  *     extracted locally (ffmpeg / pdftoppm) and returned as image blocks.
- *     Requires the session model to accept image input; degrades with a
- *     clear message otherwise. Flow A's answer still works without it.
+ *     Source resolution by default (PDF pages at 96 dpi), optional `maxPx`
+ *     longest-side cap. Requires the session model to accept image input;
+ *     degrades with a clear message otherwise.
  *
- *   vision_file_full_ingest  (context-resident files, Radiance-scoped)
- *     Puts the file itself into the session context once, instead of
- *     answering per question: for a file the user will ask many questions
- *     about, enquire re-reads it on every enquire, while ingest pays the
- *     cost once and keeps it resident. GIFs are transcoded to MP4, PDFs
- *     are rendered to page images (capped), text/code files inline as
- *     text; video/stills ride as ImageContent with the real MIME. A scoped
- *     `before_provider_request` rewriter turns video/GIF parts into
- *     Radiance `video_url` parts when the request goes to the local
- *     engine, and swaps them for an explanatory text placeholder when it
- *     goes anywhere else (other providers cannot receive video).
+ *   vision_file_full_ingest  (context-resident)
+ *     Puts the file itself into the session context once, for files the
+ *     user will ask many questions about: enquire re-reads per question,
+ *     ingest pays once and keeps it resident. Three channels:
+ *       - stills ride as ordinary ImageContent (cross-provider,
+ *         restart-safe);
+ *       - text/code files inline as text;
+ *       - motion media (video, animated GIF — transcoded to MP4) and
+ *         native PDFs use the *marker path*: the bytes live in this
+ *         extension's memory, only a short `[vision-ingest:<id>]` marker
+ *         rides in context, and a scoped `before_provider_request`
+ *         rewriter injects the real `video_url` / `file` part at Radiance
+ *         request time. Off Radiance the marker degrades to an explanatory
+ *         text note. A pi restart drops the in-memory bytes (the marker
+ *         then explains itself); PDFs additionally carry rendered page
+ *         images (100 dpi, first 12 pages) so visual questions work even
+ *         after a restart; `textOnly: true` skips the images for a much
+ *         cheaper resident footprint.
  *
  * Binary paths (ffmpeg, ffprobe, pdftoppm): resolved from, in order,
  *   1. `PI_VISION_FFMPEG` / `PI_VISION_FFPROBE` / `PI_VISION_PDFTOPPM` env vars
@@ -57,9 +63,8 @@
  *      pi auto-loads every top-level *.ts there as an extension)
  *   3. PATH lookup (works when the binaries are on the session's PATH)
  *
- * See PLAN.md for the design rationale and the server-side checklist
- * (pdfium build flag, `documents: true`), and radiance-video-findings.md
- * for the measurements this is built on.
+ * See README.md for usage, wiring, measured costs, and limitations;
+ * radiance-video-findings.md holds the wire measurements this is built on.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";

@@ -1,134 +1,140 @@
 # pi-radiance-vision
 
-A pi extension that lets a pi session understand files the built-in `read`
-tool cannot: **video, animated GIF, still images, PDFs, and text files** —
-routed to the local Radiance engine (port 8092), with the engine's text
-understanding returned into the session. Two further tools return the
-load-bearing frames/pages themselves as image blocks, and put a file
-into the session context for repeated questions.
+A pi extension that lets a session understand files the built-in `read`
+tool cannot: **video, animated GIF, still images, PDFs, and text files**.
+Media understanding is routed to the local Radiance engine and comes back
+as text; two further tools put the visuals or the file itself into the
+session context.
 
-Moved out of the nixos_config repo (its plan lived at `plans/omni-reader.md`,
-before the project was renamed) so the extension can be developed and
-tested standalone.
+The name is deliberately modest: this covers pixels, pages, and prose.
+There is no audio path — the served model has no audio tower.
 
-## Files
+## Tools
 
-| File | What |
+| Tool | Params | What it returns |
+| --- | --- | --- |
+| `vision_file_enquire` | `path`, `prompt`, `detail`, `reasoning` | One round trip: file → engine → **text answer**. The workhorse. |
+| `vision_file_slides` | `path`, `at`, `count`, `maxPx` | Up to 6 **image blocks** (key frames / key pages), extracted locally. |
+| `vision_file_full_ingest` | `path`, `textOnly` | The file itself becomes **context-resident**, for repeated questions. |
+
+### `vision_file_enquire`
+
+Sends the file to the engine (default `http://127.0.0.1:8092/v1`, override
+`PI_VISION_BASE_URL`) and returns the engine's text answer. Routing is
+minimal — the extension classifies, the engine adjudicates:
+
+- video / GIF / animated webp → `video_url` part (motion path; single-frame
+  GIFs are detected via ffprobe and routed as stills)
+- stills → `image_url` part
+- everything else → `file` part (PDFs go through the engine's pdfium text
+  extraction; whitelisted text types inline)
+
+For media, the answer ends with a `KEY:` trailer naming the load-bearing
+moments/pages; the extension parses it and points at `vision_file_slides`.
+
+### `vision_file_slides`
+
+Extracts frames (ffmpeg) or PDF pages (pdftoppm, 96 dpi ≈ print size) and
+returns them as `ImageContent` blocks — source resolution by default,
+optional `maxPx` caps the longest side (never upscales). Gated on the
+session model accepting image input; degrades with a clear message
+otherwise.
+
+### `vision_file_full_ingest`
+
+For a file the user will ask *multiple* questions about, enquire re-reads
+it per question; ingest pays the cost once:
+
+- **stills** ride as ordinary `ImageContent` (cross-provider, restart-safe);
+- **text/code** files inline as text (≤ 1 MiB);
+- **motion media and native PDFs** use the *marker path*: bytes live in the
+  extension's memory, only a short `[vision-ingest:<id>]` marker rides in
+  context, and a scoped `before_provider_request` rewriter injects the real
+  `video_url` / `file` part at Radiance request time. GIFs are transcoded
+  to MP4 on the way (a 3.4 MiB GIF became 0.2 MiB). PDFs additionally carry
+  rendered page images (100 dpi, first 12 pages) so visual questions stay
+  answerable; `textOnly: true` skips the images for a much cheaper resident
+  footprint.
+
+## Degradation
+
+| situation | behavior |
 | --- | --- |
-| `extensions/vision-reader.ts` | The extension: `vision_file_enquire` (flow A), `vision_file_slides` (flow B; source-resolution frames/pages by default, optional `maxPx` longest-side cap), `vision_file_full_ingest` (context-resident media + provider-boundary rewrite). |
-| `PLAN.md` | Original design plan, evidence, and the implementation checklist (server-side items included). |
-| `radiance-video-findings.md` | Measurements this is built on: `video_url` vs `image_url`, token/latency anatomy, `reasoning_effort`. |
+| engine unreachable | handled error text ("is it running? `ai on qwen4`") |
+| non-Radiance provider, ingest markers | explanatory text note instead of media part |
+| session model without image input, slides | clear message; enquire still works |
+| pi restart after ingest | in-memory bytes are gone; markers explain themselves, re-ingest if needed |
 
-## Quick test (no nix wiring)
+Portability note: the transport is plain OpenAI-shaped chat completions,
+but the *part vocabulary* is not — `video_url` and `file` parts are
+Radiance extensions. Only stills (`image_url`) and text are portable to
+other OpenAI-compatible servers.
+
+## Measured costs (live, `usage.prompt_tokens`)
+
+| payload | tokens |
+| --- | --- |
+| PDF text-only ingest (13–15 pp) | ~31–32 k |
+| PDF text + 12 page images (dense rulebook) | ~53 k |
+| 1 page image @ 100 dpi | ~920 |
+| 12 page images @ 100 dpi | ~1730/page (cost rises with batch size) |
+| video via marker path (~2 s clip) | ~840 |
+| GIF as single `image_url` frame | ~155 |
+
+Rule of thumb: enquire for one question, slides for "show me that",
+ingest only for multi-question sessions — and prefer `textOnly` unless
+layout/figures matter.
+
+## Setup
+
+### Quick test (no nix wiring)
 
 ```sh
-ai on qwen4                                  # start the engine (in another shell/session)
+ai on qwen4                                  # start the engine
 pi -e ~/temp/pi-radiance-vision/extensions/vision-reader.ts
 ```
 
-Then ask the session to `vision_file_enquire` a file. Base URL defaults to
-`http://127.0.0.1:8092/v1`; override with `PI_VISION_BASE_URL`.
+### Binary resolution
 
-Binary paths for `vision_file_slides` (ffmpeg / ffprobe / pdftoppm) resolve
-from: `PI_VISION_FFMPEG` / `PI_VISION_FFPROBE` / `PI_VISION_PDFTOPPM` env vars →
-an `vision-bin.ts` next to the extension (or in `~/.pi/agent/extensions/`) →
-PATH lookup.
+`ffmpeg` / `ffprobe` / `pdftoppm` resolve from, in order:
 
-## Wiring into nixos_config
+1. `PI_VISION_FFMPEG` / `PI_VISION_FFPROBE` / `PI_VISION_PDFTOPPM`
+2. `vision-bin.ts` next to the extension, or `~/.pi/agent/vision-bin.ts`
+   (generated by the nix wiring; deliberately *outside* the extensions
+   directory — pi auto-loads every top-level `*.ts` there)
+3. PATH
 
-Done (2026-12-12, commit in nixos_config `home/pi.nix`): out-of-store
-symlink `~/.pi/agent/extensions/vision-reader.ts` → this repo (edits picked up
-by `/reload`, no rebuild), generated `~/.pi/agent/vision-bin.ts` (ffmpeg /
-ffprobe / pdftoppm store paths; deliberately *outside* the extensions
-directory — pi auto-loads every top-level `*.ts` there as an extension),
-`pkgs.ffmpeg` + `pkgs.poppler-utils` in `home.packages`.
+### nixos_config wiring
 
-### Extension side (`home/pi.nix`)
+Done, in `home/pi.nix`:
 
-- Generate `~/.pi/agent/vision-bin.ts` (NOT under `extensions/` — pi loads
-  every top-level `*.ts` there as an extension) via `home.file … .text`:
+- out-of-store symlink `~/.pi/agent/extensions/vision-reader.ts` → this
+  repo (code edits picked up by `/reload`, no rebuild);
+- generated `~/.pi/agent/vision-bin.ts` with ffmpeg / ffprobe / pdftoppm
+  store paths;
+- `pkgs.ffmpeg` + `pkgs.poppler-utils` in `home.packages`.
 
-  ```nix
-  "vision-bin.ts".text = ''
-    export default {
-      ffmpeg: "${pkgs.ffmpeg}/bin/ffmpeg",
-      ffprobe: "${pkgs.ffmpeg}/bin/ffprobe",
-      pdftoppm: "${pkgs.poppler-utils}/bin/pdftoppm",
-    };
-  '';
-  ```
+Server side: the pdfium prefix build + `-DRAD_PDFIUM_DIR` live in
+`pkgs/radiance.nix`, `documents: true` in `home/radiance.nix`.
 
-  (The extension probes `~/.pi/agent/vision-bin.ts` as well as the directory
-  next to itself, so the symlink-to-repo layout works.)
-- Add `pkgs.ffmpeg` and `pkgs.poppler-utils` to `home.packages`.
+## Reference documents
 
-### Server side (`pkgs/radiance.nix`, `home/radiance.nix`)
+- `radiance-video-findings.md` — the wire measurements this is built on
+  (`video_url` vs `image_url`, token/latency anatomy, `reasoning_effort`).
 
-Done: the pdfium prefix build + `-DRAD_PDFIUM_DIR` landed in
-`pkgs/radiance.nix`, `documents: true` is set in `home/radiance.nix`, and
-`rad-pdf` exists in the deployed store output. Verification (PDF smoke
-test, token/latency notes) is still open — see `PLAN.md`.
+## Limitations
 
-## Status
+- Media understanding requires the Radiance engine; the extension is a
+  client for it, not a general-purpose vision layer.
+- Ingested media bytes are memory-resident: a pi restart drops them.
+- No audio (see above). Office docs (docx/pptx/xlsx) have no engine path
+  either — the server refuses them; a `libreoffice --convert-to pdf`
+  sidecar would be the phase-2 option, undecided.
 
-- [x] Extension implemented (flow A + flow B + full ingest)
-- [x] nixos_config wiring (`home/pi.nix`: symlink, vision-bin.ts, packages)
-- [x] Server side: pdfium + `documents: true` (verified present in config/store)
-- [ ] Smoke tests against the live engine (see `PLAN.md` checklist)
+## Rollback
 
-## The ingest tier (native-ish video, Radiance-scoped)
-
-`vision_file_full_ingest` puts the file itself into the session context once —
-for a file the user will ask many questions about, enquire re-reads it per
-question, while ingest pays the cost once and keeps it resident:
-
-- **video** rides as-is;
-- **GIFs are transcoded to MP4** (ffmpeg), so they ride the verified video
-  route end to end — and shrink (a 3.4 MiB GIF became 0.2 MiB). Single-
-  frame GIFs are detected via ffprobe frame count and treated as stills
-  (first frame as PNG), keeping the still-image advantages;
-- **motion media (video/GIF) uses the marker path** like native PDFs: the
-  bytes live in the extension's memory, only a ~450-char marker rides in
-  context, and the rewriter injects the `video_url` part at Radiance
-  request time. The session file stays small, and whatever pi's image
-  pipeline does with video-MIME ImageContent blocks becomes irrelevant;
-- **PDFs ingest both channels by default** on Radiance: the document
-  itself (marker path — bytes in the extension's memory, rewriter
-  attaches it as a `file` part: pdfium text extraction, all pages, no
-  cap) **plus** rendered page images (pdftoppm, 100 dpi, first 12
-  pages) in context. Text and visual questions are both answerable
-  without a second call. `textOnly: true` skips the images for a much
-  cheaper resident footprint (~21k vs ~53k tokens on a dense rulebook,
-  measured) but then no layout/figures are available. Off Radiance
-  there is no native path, so page images only. A pi restart drops the
-  in-memory bytes; the marker then degrades to an explanatory note.
-- **stills** ride as ordinary `ImageContent` (cross-provider, restart-safe);
-- **text/code files** inline as text.
-
-Marker path tradeoff: ingested bytes are memory-resident, so a pi restart
-drops them and the marker degrades to an explanatory note (re-ingest if
-still needed).
-- **text/code files** inline as text;
-- **stills** ride as-is.
-
-Video/GIF bytes ride as an `ImageContent` block with the real MIME; pi's
-normal image machinery stores and resends them. A `before_provider_request`
-rewriter (scoped to the openai-completions shape) then:
-
-- on Radiance (localhost:8092): converts video/GIF `image_url` parts into
-  `video_url` parts — the engine's motion path;
-- on any other provider: swaps them for a text placeholder explaining the
-  omission (and points at enquire), since those APIs cannot receive video.
-
-Still images and PDF page images pass through untouched and work on any
-image-capable provider; text works everywhere.
-
-Verified against the live engine: Radiance receives a GIF on the `video_url`
-path and describes the *moving* clip ("a screaming marmot with text 'Mods!'")
-— including via the marker-injection wire shape (tool message + synthesized
-user message carrying the part), at ~840 prompt tokens. The native PDF
-injection was verified the same way.
-
-Known open questions for the live test: how pi serializes a video-MIME
-ImageContent (assumed `image_url` data URL), TUI rendering of the part, and
-compaction behavior with large resident media.
+Remove the `home.file` entries in `home/pi.nix` (extension and
+`vision-bin.ts` gone on next activation), drop `documents: true` from
+`home/radiance.nix`, and revert the pdfium build input in
+`pkgs/radiance.nix`. The engine and every existing service shape are
+untouched; the plain `video_url`/`image_url` paths keep working regardless.
