@@ -32,9 +32,13 @@ from: `PI_OMNI_FFMPEG` / `PI_OMNI_FFPROBE` / `PI_OMNI_PDFTOPPM` env vars →
 an `omni-bin.ts` next to the extension (or in `~/.pi/agent/extensions/`) →
 PATH lookup.
 
-## Wiring into nixos_config (not done yet)
+## Wiring into nixos_config
 
-Two halves; both are checklist items in `PLAN.md`.
+Done (2026-12-12, commit in nixos_config `home/pi.nix`): out-of-store
+symlink `~/.pi/agent/extensions/omni-reader.ts` → this repo (edits picked up
+by `/reload`, no rebuild), generated `~/.pi/agent/extensions/omni-bin.ts`
+(ffmpeg/ffprobe/pdftoppm store paths), `pkgs.ffmpeg` +
+`pkgs.poppler-utils` in `home.packages`.
 
 ### Extension side (`home/pi.nix`)
 
@@ -58,14 +62,14 @@ Two halves; both are checklist items in `PLAN.md`.
 
 ### Server side (`pkgs/radiance.nix`, `home/radiance.nix`)
 
-PDF support needs the engine build to include `rad-pdf` (pdfium build input +
-`-DRAD_PDFIUM_DIR`) and the model config to set `documents: true`. Details
-and verification steps in `PLAN.md`. Video/GIF/image paths work today without
-any server change.
+Done: the pdfium prefix build + `-DRAD_PDFIUM_DIR` landed in
+`pkgs/radiance.nix`, `documents: true` is set in `home/radiance.nix`, and
+`rad-pdf` exists in the deployed store output. Verification (PDF smoke
+test, token/latency notes) is still open — see `PLAN.md`.
 
 ## Status
 
 - [x] Extension implemented (flow A + flow B)
-- [ ] Smoke tests (see `PLAN.md` checklist)
-- [ ] nixos_config wiring (above)
-- [ ] Server side: pdfium + `documents: true` (see `PLAN.md`)
+- [x] nixos_config wiring (`home/pi.nix`: symlink, omni-bin.ts, packages)
+- [x] Server side: pdfium + `documents: true` (verified present in config/store)
+- [ ] Smoke tests against the live engine (see `PLAN.md` checklist)
