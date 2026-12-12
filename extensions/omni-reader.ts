@@ -720,36 +720,34 @@ export default async function (pi: ExtensionAPI) {
 		description: [
 			"Fully load a file into the current session context, once: video,",
 			"animated GIF (transcoded to MP4; single-frame GIFs become still",
-			"images), still image, PDF (native on Radiance, else page images),",
-			"or text/code file. Use this when the user plans to ask",
-			"several questions about the same file: omni_file_enquire has to",
-			'"read" the file again on every enquire, while ingest is a one-time '
+			"images), still image, PDF, or text/code file. Use this when the user",
+			"plans to ask several questions about the same file:",
+			'omni_file_enquire has to'
+			+ " \"read\" the file again on every enquire, while ingest is a one-time "
 			+ "action — but it costs context: the file is re-sent with every "
 			+ "request from now on. For a single question, prefer "
 			+ "omni_file_enquire.",
 			"Video/GIF motion is only preserved on the local Radiance engine "
 			+ "(port 8092); requests to other providers replace the clip with a "
-			+ "text explanation instead of attaching it. PDFs ingest natively on "
-			+ "Radiance (pdfium text extraction, all pages, no rendering — "
-			+ "mode 'native'); elsewhere they render to page images (mode "
-			+ "'images', capped), which works on any image-capable provider. "
-			+ "Text/code files inline as text.",
-			"PDF fidelity: 'native' carries TEXT ONLY (pdfium extraction) — no "
-			+ "layout, figures, charts, colors, or anything else visual. If the "
-			+ "question is about how the document LOOKS (diagrams, formatting, "
-			+ "positions), re-ingest with mode 'images'.",
+			+ "text explanation instead of attaching it. Text/code files inline "
+			+ "as text.",
+			"PDFs ingest BOTH channels by default on Radiance: native text (all "
+			+ "pages) plus rendered page images (first 12), so text and visual "
+			+ "questions are both answerable without a second call. Pass "
+			+ "textOnly for the cheap text-only footprint (no layout/figures "
+			+ "then). Off Radiance, page images only.",
 		].join("\n"),
 		promptSnippet: "load a video/GIF/image/PDF/text file into the session context once, for repeated questions about it",
 		promptGuidelines: [
 			"Use omni_file_full_ingest only when the user will ask multiple questions about the same video/GIF/image: it loads the file into context permanently (re-sent every turn), while omni_file_enquire re-reads the file per question at no lasting context cost.",
-			"Native PDF ingest is text-only: for visual questions about a PDF (layout, figures, charts, formatting), use mode 'images' instead — or re-ingest with mode 'images' if native ingest already happened.",
+			"PDF ingest includes both text and page images by default, so visual questions (layout, figures) are covered; pass textOnly only when the resident cost matters and the questions are purely textual.",
 		],
 		parameters: Type.Object({
 			path: Type.String({ description: "Path to the file to ingest (video, GIF, image, PDF, or text)." }),
-			mode: Type.Optional(
-				StringEnum(["auto", "native", "images"] as const, {
+			textOnly: Type.Optional(
+				Type.Boolean({
 					description:
-						"PDF only. 'native' attaches the PDF itself (Radiance document path: pdfium text extraction, all pages, no rendering) — text only, no layout/figures/visual information. 'images' renders pages to images (works on any image-capable provider) — the only mode that exposes how the document looks. 'auto' (default): native on Radiance, images elsewhere.",
+						"PDF only. Default (false) ingests both channels: native text (Radiance) plus rendered page images, so visual questions are always answerable. true skips the page images for a much cheaper resident footprint — but then no layout/figures/visual information is available.",
 				}),
 			),
 		}),
@@ -774,20 +772,22 @@ export default async function (pi: ExtensionAPI) {
 			const radiance = isRadianceCtx(ctx);
 			const name = basename(path);
 
-			// --- PDF: native file part on Radiance, page images elsewhere ----
+			// --- PDF: both channels by default ---------------------------------
+			// Default ingest gives the model everything: native text (on
+			// Radiance) AND rendered page images. textOnly trades the visual
+			// channel away for a much cheaper resident footprint. Off
+			// Radiance there is no native path, so images only.
 			if (mime === "application/pdf") {
-				const requested = params.mode ?? "auto";
-				// auto: native on Radiance (the engine's document path), page
-				// images elsewhere (works on any image-capable provider).
-				const mode = requested === "auto" ? (radiance ? "native" : "images") : requested;
-				if (mode === "native" && !radiance) {
+				const textOnly = params.textOnly === true;
+				const native = radiance;
+				if (textOnly && !native) {
 					return {
-						content: [{ type: "text", text: `omni_file_full_ingest: native PDF ingest requires the local Radiance engine; this session's model is ${providerLabel(ctx)}. Use mode "images" (works on any image-capable provider) or omni_file_enquire.` }],
-						details: { path, mime, mode: "native" },
-						isError: true,
+						content: [{ type: "text", text: `omni_file_full_ingest: text-only PDF ingest requires the local Radiance engine; this session's model is ${providerLabel(ctx)}. Ingesting page images instead (works on any image-capable provider).` }],
+						details: { path, mime },
 					};
 				}
-				if (mode !== "images") {
+				const content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> = [];
+				if (native) {
 					const b64 = buf.toString("base64");
 					if (b64.length > MAX_BODY_MIB * 1024 * 1024) {
 						return {
@@ -798,21 +798,20 @@ export default async function (pi: ExtensionAPI) {
 					}
 					const id = newIngestId();
 					ingestStore.set(id, { filename: name, mime: "application/pdf", b64, kind: "pdf" });
-					return {
-						content: [
-							{
-								type: "text",
-								text:
-									`Ingested ${name} (${(buf.length / 1048576).toFixed(1)} MiB) natively into the session context. ` +
-									"On Radiance requests it is attached as the document itself (pdfium text extraction, all pages, no rendering, no page cap); " +
-									`on other providers it is replaced by a placeholder (this session's model is ${providerLabel(ctx)}${radiance ? " — Radiance, native document path" : ""}). ` +
-									"This is TEXT ONLY: no layout, figures, charts, or other visual information is available — for questions about how the document looks, re-ingest with mode 'images'. " +
-									"The bytes live in the extension's memory, not in context tokens; a pi restart drops them (re-ingest if needed). " +
-									`[omni-ingest:${id}]`,
-							},
-						],
-						details: { path, mime, mode: "native", id },
-					};
+					content.push({
+						type: "text",
+						text:
+							`Ingested ${name} (${(buf.length / 1048576).toFixed(1)} MiB)${textOnly ? " (text only)" : ""} into the session context. ` +
+							"The document itself is attached on Radiance requests (pdfium text extraction, all pages, no rendering, no page cap). " +
+							(textOnly
+								? "Text only: no layout, figures, or other visual information is available — re-ingest without textOnly for the visual channel. "
+								: "Page images are included below, so layout and figures are covered. ") +
+							"The native bytes live in the extension's memory, not in context tokens; a pi restart drops them (re-ingest if needed). " +
+							`[omni-ingest:${id}]`,
+					});
+					if (textOnly) {
+						return { content, details: { path, mime, textOnly: true, id } };
+					}
 				}
 				let rendered: { pages: Buffer[]; total: number };
 				try {
@@ -833,20 +832,17 @@ export default async function (pi: ExtensionAPI) {
 					};
 				}
 				const truncated = rendered.pages.length < rendered.total;
-				const content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> = [
-					{
-						type: "text",
-						text:
-							`Ingested ${name}: rendered ${rendered.pages.length} of ${rendered.total} pages to images (100 dpi) ` +
-							`into the session context${truncated ? ` — pages beyond ${MAX_INGEST_PAGES} were dropped; use omni_file_enquire to reach them` : ""}. ` +
-							"Re-sent with every request from now on; works on any image-capable provider.",
-					},
-				];
+				content.push({
+					type: "text",
+					text:
+						`Rendered ${rendered.pages.length} of ${rendered.total} pages to images (100 dpi)${truncated ? ` — pages beyond ${MAX_INGEST_PAGES} were dropped; use omni_file_enquire to reach them` : ""}. ` +
+						"Re-sent with every request from now on; works on any image-capable provider.",
+				});
 				for (const [i, page] of rendered.pages.entries()) {
 					content.push({ type: "text", text: `[page ${i + 1}/${rendered.pages.length}]` });
 					content.push({ type: "image", data: page.toString("base64"), mimeType: "image/png" });
 				}
-				return { content, details: { path, mime, pages: rendered.pages.length, total: rendered.total, truncated } };
+				return { content, details: { path, mime, pages: rendered.pages.length, total: rendered.total, truncated, native } };
 			}
 
 			// --- text/code: inline as text -----------------------------------
