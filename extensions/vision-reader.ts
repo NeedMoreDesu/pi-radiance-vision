@@ -2,9 +2,9 @@
  * vision-reader — pi tools that let a session understand files the built-in
  * `read` cannot: video, animated GIF, still images, PDFs, and text files.
  *
- * Media understanding is routed to the local Radiance engine (OpenAI-
- * compatible chat completions, default `http://127.0.0.1:8092/v1`, override
- * with `PI_VISION_BASE_URL`); the engine's text understanding comes back
+ * Media understanding is routed to the local Radiance engine (default
+ * `http://127.0.0.1:8092/v1`, override with `PI_VISION_BASE_URL`); the
+ * engine's text understanding comes back
  * into the session as a tool result. The session model itself never needs
  * image input for that path — the engine does the seeing. Audio is not
  * covered: the served model has no audio tower.
@@ -246,7 +246,7 @@ async function postChat(
 			status: 0,
 			message:
 				`cannot reach the local engine at ${baseUrl()} (${(err as Error).message}). ` +
-				"Is the engine running? Start it, or point PI_VISION_BASE_URL at a reachable OpenAI-compatible endpoint.",
+				"Is the engine running? Start it, or point PI_VISION_BASE_URL at a reachable Radiance endpoint.",
 		};
 	}
 	const body = await res.text();

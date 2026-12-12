@@ -65,10 +65,9 @@ it per question; ingest pays the cost once:
 | session model without image input, slides | clear message; enquire still works |
 | pi restart after ingest | in-memory bytes are gone; markers explain themselves, re-ingest if needed |
 
-Portability note: the transport is plain OpenAI-shaped chat completions,
-but the *part vocabulary* is not — `video_url` and `file` parts are
-Radiance extensions. Only stills (`image_url`) and text are portable to
-other OpenAI-compatible servers.
+Portability note: `video_url` and `file` parts are Radiance extensions;
+anywhere else they are replaced by explanatory text (see Degradation).
+Only stills (`image_url`) and text travel to any endpoint.
 
 ## Measured costs (live, `usage.prompt_tokens`)
 
@@ -87,12 +86,10 @@ layout/figures matter.
 
 ## Requirements
 
-- **Engine:** an OpenAI-compatible multimodal server. Default
-  `http://127.0.0.1:8092/v1` (Radiance); override with `PI_VISION_BASE_URL`.
-  Full capability needs a server that accepts `video_url` and `file` parts —
-  for Radiance that means `documents: true` plus a pdfium-enabled build (the
-  PDF text-extraction path). Any OpenAI-compatible multimodal server covers
-  stills and text.
+- **Engine:** Radiance — the local multimodal engine. Default
+  `http://127.0.0.1:8092/v1`; override with `PI_VISION_BASE_URL`. Full
+  capability needs Radiance's PDF path: `documents: true` plus a
+  pdfium-enabled build (the PDF text-extraction path).
 - **Binaries** (for `vision_file_slides`, PDF page rendering, and GIF
   transcoding): `ffmpeg`, `ffprobe`, and `pdftoppm` (from poppler-utils).
   They resolve from, in order:
@@ -106,7 +103,7 @@ layout/figures matter.
 ## Setup
 
 ```sh
-# 1. start your engine (whatever command starts your OpenAI-compatible server)
+# 1. start your engine (whatever command starts your radiance server)
 # 2. load the extension:
 pi -e /path/to/pi-radiance-vision/extensions/vision-reader.ts
 #    …or symlink it into ~/.pi/agent/extensions/ to have it auto-loaded.
