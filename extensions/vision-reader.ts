@@ -59,7 +59,7 @@
  * Binary paths (ffmpeg, ffprobe, pdftoppm): resolved from, in order,
  *   1. `PI_VISION_FFMPEG` / `PI_VISION_FFPROBE` / `PI_VISION_PDFTOPPM` env vars
  *   2. `vision-bin.ts` next to this file, or `~/.pi/agent/vision-bin.ts` — the
- *      nix wiring generates the latter (outside the extensions directory:
+ *      deployment wiring may generate the latter (outside the extensions directory:
  *      pi auto-loads every top-level *.ts there as an extension)
  *   3. PATH lookup (works when the binaries are on the session's PATH)
  *
@@ -111,7 +111,7 @@ const ENV_OVERRIDES: Record<BinName, string> = {
 	pdftoppm: "PI_VISION_PDFTOPPM",
 };
 
-/** Constants from the nix-generated `vision-bin.ts`, if one is deployed. */
+/** Constants from the generated `vision-bin.ts`, if one is deployed. */
 let generatedBins: Partial<Record<BinName, string>> = {};
 
 async function loadGeneratedBins(): Promise<void> {
@@ -246,7 +246,7 @@ async function postChat(
 			status: 0,
 			message:
 				`cannot reach the local engine at ${baseUrl()} (${(err as Error).message}). ` +
-				"Is it running? Start it with `ai on qwen4` (or set PI_VISION_BASE_URL).",
+				"Is the engine running? Start it, or point PI_VISION_BASE_URL at a reachable OpenAI-compatible endpoint.",
 		};
 	}
 	const body = await res.text();
