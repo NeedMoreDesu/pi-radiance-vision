@@ -365,7 +365,7 @@ function providerLabel(ctx: unknown): string {
 export default async function (pi: ExtensionAPI) {
 	await loadGeneratedBins();
 
-	// --- flow A: understand the file, text answer back --------------------
+	// --- vision_file_enquire: understand the file, text answer back --------------------
 
 	pi.registerTool({
 		name: "vision_file_enquire",
@@ -522,7 +522,7 @@ export default async function (pi: ExtensionAPI) {
 		},
 	});
 
-	// --- flow B: the visuals themselves -----------------------------------
+	// --- vision_file_slides: the visuals themselves -----------------------------------
 
 	pi.registerTool({
 		name: "vision_file_slides",
