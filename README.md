@@ -90,11 +90,16 @@ question, while ingest pays the cost once and keeps it resident:
   context, and the rewriter injects the `video_url` part at Radiance
   request time. The session file stays small, and whatever pi's image
   pipeline does with video-MIME ImageContent blocks becomes irrelevant;
-- **PDFs ingest natively on Radiance**: same marker mechanism, but the
-  rewriter attaches the document itself (pdfium text extraction, all pages,
-  no rendering, no page cap). Elsewhere (or `mode: "images"`) pages render
-  to PNGs (pdftoppm, 100 dpi, first 12 pages), which works on any
-  image-capable provider.
+- **PDFs ingest natively on Radiance**: the bytes stay in the extension's
+  memory, only a small marker rides in context, and the rewriter attaches
+  the document itself on Radiance requests — pdfium text extraction, all
+  pages, no rendering, no page cap. **But native is text-only**: no layout,
+  figures, charts, or anything visual — for "what does it look like"
+  questions, use `mode: "images"` (the tool description, guidelines, and
+  the ingest result all say so). Elsewhere (or `mode: "images"`) pages
+  render to PNGs (pdftoppm, 100 dpi, first 12 pages), which works on any
+  image-capable provider. A pi restart drops the in-memory bytes; the
+  marker then degrades to an explanatory note.
 - **stills** ride as ordinary `ImageContent` (cross-provider, restart-safe);
 - **text/code files** inline as text.
 

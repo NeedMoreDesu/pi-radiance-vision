@@ -734,17 +734,22 @@ export default async function (pi: ExtensionAPI) {
 			+ "mode 'native'); elsewhere they render to page images (mode "
 			+ "'images', capped), which works on any image-capable provider. "
 			+ "Text/code files inline as text.",
+			"PDF fidelity: 'native' carries TEXT ONLY (pdfium extraction) — no "
+			+ "layout, figures, charts, colors, or anything else visual. If the "
+			+ "question is about how the document LOOKS (diagrams, formatting, "
+			+ "positions), re-ingest with mode 'images'.",
 		].join("\n"),
 		promptSnippet: "load a video/GIF/image/PDF/text file into the session context once, for repeated questions about it",
 		promptGuidelines: [
 			"Use omni_file_full_ingest only when the user will ask multiple questions about the same video/GIF/image: it loads the file into context permanently (re-sent every turn), while omni_file_enquire re-reads the file per question at no lasting context cost.",
+			"Native PDF ingest is text-only: for visual questions about a PDF (layout, figures, charts, formatting), use mode 'images' instead — or re-ingest with mode 'images' if native ingest already happened.",
 		],
 		parameters: Type.Object({
 			path: Type.String({ description: "Path to the file to ingest (video, GIF, image, PDF, or text)." }),
 			mode: Type.Optional(
 				StringEnum(["auto", "native", "images"] as const, {
 					description:
-						"PDF only. 'native' attaches the PDF itself (Radiance document path: pdfium text extraction, all pages, no rendering). 'images' renders pages to images (works on any image-capable provider). 'auto' (default): native on Radiance, images elsewhere.",
+						"PDF only. 'native' attaches the PDF itself (Radiance document path: pdfium text extraction, all pages, no rendering) — text only, no layout/figures/visual information. 'images' renders pages to images (works on any image-capable provider) — the only mode that exposes how the document looks. 'auto' (default): native on Radiance, images elsewhere.",
 				}),
 			),
 		}),
@@ -801,6 +806,7 @@ export default async function (pi: ExtensionAPI) {
 									`Ingested ${name} (${(buf.length / 1048576).toFixed(1)} MiB) natively into the session context. ` +
 									"On Radiance requests it is attached as the document itself (pdfium text extraction, all pages, no rendering, no page cap); " +
 									`on other providers it is replaced by a placeholder (this session's model is ${providerLabel(ctx)}${radiance ? " — Radiance, native document path" : ""}). ` +
+									"This is TEXT ONLY: no layout, figures, charts, or other visual information is available — for questions about how the document looks, re-ingest with mode 'images'. " +
 									"The bytes live in the extension's memory, not in context tokens; a pi restart drops them (re-ingest if needed). " +
 									`[omni-ingest:${id}]`,
 							},
