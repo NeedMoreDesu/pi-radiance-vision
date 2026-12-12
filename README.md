@@ -36,27 +36,27 @@ PATH lookup.
 
 Done (2026-12-12, commit in nixos_config `home/pi.nix`): out-of-store
 symlink `~/.pi/agent/extensions/omni-reader.ts` → this repo (edits picked up
-by `/reload`, no rebuild), generated `~/.pi/agent/extensions/omni-bin.ts`
-(ffmpeg/ffprobe/pdftoppm store paths), `pkgs.ffmpeg` +
-`pkgs.poppler-utils` in `home.packages`.
+by `/reload`, no rebuild), generated `~/.pi/agent/omni-bin.ts` (ffmpeg /
+ffprobe / pdftoppm store paths; deliberately *outside* the extensions
+directory — pi auto-loads every top-level `*.ts` there as an extension),
+`pkgs.ffmpeg` + `pkgs.poppler-utils` in `home.packages`.
 
 ### Extension side (`home/pi.nix`)
 
-- Link `extensions/omni-reader.ts` to `~/.pi/agent/extensions/omni-reader.ts`
-  (same pattern as `assets/pi/extensions/status-line.ts`, `force = true`).
-- Generate `~/.pi/agent/extensions/omni-bin.ts` via `home.file … .text`:
+- Generate `~/.pi/agent/omni-bin.ts` (NOT under `extensions/` — pi loads
+  every top-level `*.ts` there as an extension) via `home.file … .text`:
 
   ```nix
   "omni-bin.ts".text = ''
     export default {
-      ffmpeg = "${pkgs.ffmpeg}/bin/ffmpeg";
-      ffprobe = "${pkgs.ffmpeg}/bin/ffprobe";
-      pdftoppm = "${pkgs.poppler-utils}/bin/pdftoppm";
+      ffmpeg: "${pkgs.ffmpeg}/bin/ffmpeg",
+      ffprobe: "${pkgs.ffmpeg}/bin/ffprobe",
+      pdftoppm: "${pkgs.poppler-utils}/bin/pdftoppm",
     };
   '';
   ```
 
-  (The extension probes this file in `~/.pi/agent/extensions/` as well as
+  (The extension probes `~/.pi/agent/omni-bin.ts` as well as the directory
   next to itself, so the symlink-to-repo layout works.)
 - Add `pkgs.ffmpeg` and `pkgs.poppler-utils` to `home.packages`.
 

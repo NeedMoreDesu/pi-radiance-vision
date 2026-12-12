@@ -37,8 +37,9 @@
  *
  * Binary paths (ffmpeg, ffprobe, pdftoppm): resolved from, in order,
  *   1. `PI_OMNI_FFMPEG` / `PI_OMNI_FFPROBE` / `PI_OMNI_PDFTOPPM` env vars
- *   2. `omni-bin.ts` next to this file (or in `~/.pi/agent/extensions/`) —
- *      the nix wiring generates that file with store paths interpolated
+ *   2. `omni-bin.ts` next to this file, or `~/.pi/agent/omni-bin.ts` — the
+ *      nix wiring generates the latter (outside the extensions directory:
+ *      pi auto-loads every top-level *.ts there as an extension)
  *   3. PATH lookup (works when the binaries are on the session's PATH)
  *
  * See PLAN.md for the design rationale and the server-side checklist
@@ -90,11 +91,13 @@ let generatedBins: Partial<Record<BinName, string>> = {};
 
 async function loadGeneratedBins(): Promise<void> {
 	// The extension is usually deployed as a symlink into pi's extensions
-	// directory; node resolves relative imports from the *real* path, so
-	// check both the repo location and the generated file next to the link.
+	// directory; node resolves relative imports from the *real* path, so also
+	// check the constants file deployed outside the extensions directory
+	// (pi auto-loads every top-level *.ts under extensions/ as an extension,
+	// so the generated file must not live there).
 	const candidates = [
 		new URL("./omni-bin.ts", import.meta.url).href,
-		`file://${join(homedir(), ".pi", "agent", "extensions", "omni-bin.ts")}`,
+		`file://${join(homedir(), ".pi", "agent", "omni-bin.ts")}`,
 	];
 	for (const href of candidates) {
 		try {
