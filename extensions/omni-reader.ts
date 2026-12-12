@@ -1,0 +1,636 @@
+/**
+ * omni-reader — pi tool that lets a session understand files the built-in
+ * `read` cannot: video, animated GIF, still images, PDFs, and text files.
+ *
+ * Everything is routed to the local Radiance engine (OpenAI-compatible
+ * chat completions, default `http://127.0.0.1:8092/v1`, override with
+ * `PI_OMNI_BASE_URL`) and the engine's text understanding comes back into
+ * the session as a tool result. The session model itself never needs image
+ * input for that path — the engine does the seeing.
+ *
+ * Two tools:
+ *
+ *   omni_file_enquire  (flow A, the workhorse)
+ *     One round trip: file -> engine -> text answer. Routing is deliberately
+ *     minimal — the extension separates *media* from *everything else* and
+ *     lets the engine adjudicate the rest:
+ *       video/*, image/gif, animated webp  -> `video_url` part
+ *                                              (motion path; `image_url`
+ *                                              would flatten to one frame)
+ *       image/png|jpeg|webp|bmp            -> `image_url` part
+ *       everything else                    -> `file` part
+ *     The engine does the real dispatch on the file path (PDF -> per-page
+ *     text + picture via rad-pdf; whitelisted text -> text part; anything
+ *     else -> its own "not served" error, surfaced verbatim here). Audio is
+ *     never understood: the served model has no audio tower.
+ *
+ *     For media, the prompt asks the engine to end with a `KEY:` trailer
+ *     naming the load-bearing moments/pages; the trailer is parsed out and
+ *     turned into a pointer at `omni_file_slides`, so "must-see" detection
+ *     stays model-decided with zero extra protocol.
+ *
+ *   omni_file_slides   (flow B, experimental)
+ *     The load-bearing visuals themselves — key frames / key pages —
+ *     extracted locally (ffmpeg / pdftoppm) and returned as image blocks.
+ *     Requires the session model to accept image input; degrades with a
+ *     clear message otherwise. Flow A's answer still works without it.
+ *
+ * Binary paths (ffmpeg, ffprobe, pdftoppm): resolved from, in order,
+ *   1. `PI_OMNI_FFMPEG` / `PI_OMNI_FFPROBE` / `PI_OMNI_PDFTOPPM` env vars
+ *   2. `omni-bin.ts` next to this file (or in `~/.pi/agent/extensions/`) —
+ *      the nix wiring generates that file with store paths interpolated
+ *   3. PATH lookup (works when the binaries are on the session's PATH)
+ *
+ * See PLAN.md for the design rationale and the server-side checklist
+ * (pdfium build flag, `documents: true`), and radiance-video-findings.md
+ * for the measurements this is built on.
+ */
+
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { StringEnum } from "@earendil-works/pi-ai";
+import { readFileSync, statSync, mkdtempSync, rmSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { basename, extname, join } from "node:path";
+import { tmpdir, homedir } from "node:os";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+const DEFAULT_BASE_URL = "http://127.0.0.1:8092/v1";
+/** Refuse above this: the server body cap is 512 MiB and base64 adds ~33%. */
+const MAX_BODY_MIB = 400;
+/** Hard cap on returned image blocks from omni_file_slides. */
+const MAX_SLIDES = 6;
+/** Longest side of an extracted frame/page, in px. */
+const SLIDE_MAX_PX = 768;
+/** exec timeout for local frame/page extraction. */
+const EXTRACT_TIMEOUT_MS = 60_000;
+
+const KEY_INSTRUCTION =
+	"\n\nIf any moment or visual is load-bearing for understanding this answer, " +
+	"end your reply with a line `KEY: <comma-separated timestamps or page numbers>`. " +
+	"Use seconds like `1.2,3.4` for video/GIF, page numbers for documents. " +
+	"Omit the line entirely if nothing is load-bearing.";
+
+// ---------------------------------------------------------------------------
+// Binary resolution
+// ---------------------------------------------------------------------------
+
+type BinName = "ffmpeg" | "ffprobe" | "pdftoppm";
+
+const ENV_OVERRIDES: Record<BinName, string> = {
+	ffmpeg: "PI_OMNI_FFMPEG",
+	ffprobe: "PI_OMNI_FFPROBE",
+	pdftoppm: "PI_OMNI_PDFTOPPM",
+};
+
+/** Constants from the nix-generated `omni-bin.ts`, if one is deployed. */
+let generatedBins: Partial<Record<BinName, string>> = {};
+
+async function loadGeneratedBins(): Promise<void> {
+	// The extension is usually deployed as a symlink into pi's extensions
+	// directory; node resolves relative imports from the *real* path, so
+	// check both the repo location and the generated file next to the link.
+	const candidates = [
+		new URL("./omni-bin.ts", import.meta.url).href,
+		`file://${join(homedir(), ".pi", "agent", "extensions", "omni-bin.ts")}`,
+	];
+	for (const href of candidates) {
+		try {
+			const mod = (await import(href)) as { default?: Partial<Record<BinName, string>> };
+			if (mod?.default && typeof mod.default === "object") {
+				generatedBins = mod.default;
+				return;
+			}
+		} catch {
+			// not there (or not loadable); try the next candidate / PATH
+		}
+	}
+}
+
+async function bin(name: BinName): Promise<string> {
+	const env = process.env[ENV_OVERRIDES[name]];
+	if (env) return env;
+	const generated = generatedBins[name];
+	if (generated) return generated;
+	return name; // PATH fallback
+}
+
+// ---------------------------------------------------------------------------
+// File type routing
+// ---------------------------------------------------------------------------
+
+const EXT_MIME: Record<string, string> = {
+	// video
+	mp4: "video/mp4",
+	m4v: "video/mp4",
+	webm: "video/webm",
+	mov: "video/quicktime",
+	mkv: "video/x-matroska",
+	avi: "video/x-msvideo",
+	// image
+	gif: "image/gif",
+	png: "image/png",
+	jpg: "image/jpeg",
+	jpeg: "image/jpeg",
+	webp: "image/webp",
+	bmp: "image/bmp",
+	// common documents the engine serves via the file path
+	pdf: "application/pdf",
+};
+
+type Route = "video" | "still" | "webp" | "file";
+
+function sniffMime(path: string, head: Buffer): string {
+	if (head.subarray(0, 5).toString("latin1") === "%PDF-") return "application/pdf";
+	const ext = extname(path).toLowerCase().replace(/^\./, "");
+	return EXT_MIME[ext] ?? "application/octet-stream";
+}
+
+function routeFor(mime: string): Route {
+	if (mime.startsWith("video/")) return "video";
+	// Motion belongs on the video_url path: image_url flattens animated
+	// input to its first frame (verified — see radiance-video-findings.md).
+	if (mime === "image/gif") return "video";
+	// Animated webp is tried on the video path first; image_url is the
+	// fallback if the engine refuses it (handled in enquire).
+	if (mime === "image/webp") return "webp";
+	if (mime === "image/png" || mime === "image/jpeg" || mime === "image/bmp") return "still";
+	return "file";
+}
+
+const MOTION_ROUTES: ReadonlySet<Route> = new Set(["video", "webp"]);
+
+// ---------------------------------------------------------------------------
+// Engine calls
+// ---------------------------------------------------------------------------
+
+type EnginePart =
+	| { type: "text"; text: string }
+	| { type: "video_url"; video_url: { url: string; detail?: string } }
+	| { type: "image_url"; image_url: { url: string; detail?: string } }
+	| { type: "file"; file: { filename: string; file_data: string; detail?: string } };
+
+type ChatResult =
+	| { ok: true; text: string; usage?: unknown }
+	| { ok: false; status: number; message: string };
+
+function extractErrorMessage(body: string): string {
+	try {
+		const parsed = JSON.parse(body) as { error?: { message?: string } | string };
+		if (typeof parsed.error === "string") return parsed.error;
+		if (parsed.error?.message) return parsed.error.message;
+	} catch {
+		// not JSON: fall through to the raw body
+	}
+	const trimmed = body.trim();
+	return trimmed.length > 500 ? `${trimmed.slice(0, 500)}…` : trimmed || "empty error body";
+}
+
+async function postChat(
+	content: EnginePart[],
+	signal: AbortSignal | undefined,
+): Promise<ChatResult> {
+	let res: Response;
+	try {
+		res = await fetch(`${baseUrl()}/chat/completions`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				// `model` is omitted on purpose: Radiance serves one model and
+				// resolves the default itself (see PLAN.md).
+				messages: [{ role: "user", content }],
+				stream: false,
+			}),
+			signal,
+		});
+	} catch (err) {
+		if ((err as Error)?.name === "AbortError") throw err;
+		return {
+			ok: false,
+			status: 0,
+			message:
+				`cannot reach the local engine at ${baseUrl()} (${(err as Error).message}). ` +
+				"Is it running? Start it with `ai on qwen4` (or set PI_OMNI_BASE_URL).",
+		};
+	}
+	const body = await res.text();
+	if (!res.ok) return { ok: false, status: res.status, message: extractErrorMessage(body) };
+	try {
+		const json = JSON.parse(body) as {
+			choices?: Array<{ message?: { content?: unknown } }>;
+			usage?: unknown;
+		};
+		const raw = json.choices?.[0]?.message?.content;
+		// Non-streaming chat completions normally answer with a string; some
+		// servers return a parts array. Flatten whatever we get.
+		const text =
+			typeof raw === "string"
+				? raw
+				: Array.isArray(raw)
+					? raw
+							.map((p) => (typeof p === "string" ? p : (p as { text?: string })?.text ?? ""))
+							.join("")
+					: "";
+		return { ok: true, text, usage: json.usage };
+	} catch (err) {
+		return { ok: false, status: res.status, message: `unparseable response: ${(err as Error).message}` };
+	}
+}
+
+function baseUrl(): string {
+	return process.env.PI_OMNI_BASE_URL ?? DEFAULT_BASE_URL;
+}
+
+function filePart(filename: string, dataUrl: string, detail?: string): EnginePart {
+	return { type: "file", file: detail ? { filename, file_data: dataUrl, detail } : { filename, file_data: dataUrl } };
+}
+
+// ---------------------------------------------------------------------------
+// KEY trailer
+// ---------------------------------------------------------------------------
+
+/**
+ * Parse and strip the `KEY:` trailer the engine appends for media prompts.
+ * Returns the reply text without the trailer plus the raw key list (or null).
+ */
+function stripKeyTrailer(text: string): { text: string; keys: string | null } {
+	const match = text.match(/\n[ \t]*KEY:[ \t]*([^\n]+)[ \t]*$/);
+	if (!match || match.index === undefined) return { text, keys: null };
+	return { text: text.slice(0, match.index).trimEnd(), keys: match[1].trim() };
+}
+
+// ---------------------------------------------------------------------------
+// Extension
+// ---------------------------------------------------------------------------
+
+export default async function (pi: ExtensionAPI) {
+	await loadGeneratedBins();
+
+	// --- flow A: understand the file, text answer back --------------------
+
+	pi.registerTool({
+		name: "omni_file_enquire",
+		label: "Omni File Enquire",
+		description: [
+			"Understand a file the built-in read tool cannot: video (mp4/webm/mov/mkv),",
+			"animated GIF, still image (png/jpeg/webp/bmp), PDF, or a text file.",
+			"The file is sent to the local multimodal engine and its understanding",
+			"comes back as text — the session model does not need to see images.",
+			"Prefer the built-in read for source code and plain text files;",
+			"this tool is for files whose content is visual or document-shaped.",
+			"Audio is not understood (the model has no audio tower); audio files",
+			"will be refused by the engine.",
+		].join("\n"),
+		promptSnippet: "understand video, GIF, PDF, or image files via the local multimodal engine",
+		promptGuidelines: [
+			"Use omni_file_enquire to understand video, animated GIF, still image, or PDF files — the built-in read tool only handles text and single still frames.",
+			"Use omni_file_slides after omni_file_enquire when specific frames or pages of a video/PDF need to be seen directly (its KEY line points at them).",
+		],
+		parameters: Type.Object({
+			path: Type.String({ description: "Path to the file." }),
+			prompt: Type.Optional(
+				Type.String({
+					description: "What to ask about the file. Default: describe its content.",
+				}),
+			),
+			detail: Type.Optional(
+				StringEnum(["auto", "low", "high"] as const, {
+					description: "Detail budget for image/file parts. Default: auto.",
+				}),
+			),
+		}),
+
+		async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
+			const path = params.path;
+			let buf: Buffer;
+			try {
+				const stat = statSync(path);
+				if (!stat.isFile()) {
+					return { content: [{ type: "text", text: `omni_file_enquire: ${path} is not a regular file.` }], details: { path } };
+				}
+				buf = readFileSync(path);
+			} catch (err) {
+				return {
+					content: [{ type: "text", text: `omni_file_enquire: cannot read ${path}: ${(err as Error).message}` }],
+					details: { path },
+				};
+			}
+
+			const mime = sniffMime(path, buf.subarray(0, 16));
+			const route = routeFor(mime);
+			const filename = basename(path);
+			const b64 = buf.toString("base64");
+			if (b64.length > MAX_BODY_MIB * 1024 * 1024) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: `omni_file_enquire: ${filename} is too large to inline (base64 would exceed ${MAX_BODY_MIB} MiB; the server body cap is 512 MiB).`,
+						},
+					],
+					details: { path, mime, route },
+				};
+			}
+			const dataUrl = `data:${mime};base64,${b64}`;
+			const detail = params.detail && params.detail !== "auto" ? params.detail : undefined;
+
+			let prompt = params.prompt ?? "Describe this file's content.";
+			if (MOTION_ROUTES.has(route)) prompt += KEY_INSTRUCTION;
+
+			const partFor = (r: Route): EnginePart => {
+				switch (r) {
+					case "video":
+						return { type: "video_url", video_url: detail ? { url: dataUrl, detail } : { url: dataUrl } };
+					case "still":
+						return { type: "image_url", image_url: detail ? { url: dataUrl, detail } : { url: dataUrl } };
+					case "webp":
+						return { type: "video_url", video_url: detail ? { url: dataUrl, detail } : { url: dataUrl } };
+					case "file":
+						return filePart(filename, dataUrl, detail);
+				}
+			};
+
+			let result = await postChat([{ type: "text", text: prompt }, partFor(route)], signal);
+
+			// Animated webp: try the video path, fall back to image_url if the
+			// engine refuses it (only the first frame would be seen then).
+			let usedRoute = route;
+			if (route === "webp" && !result.ok) {
+				const fallback = await postChat(
+					[{ type: "text", text: prompt }, { type: "image_url", image_url: detail ? { url: dataUrl, detail } : { url: dataUrl } }],
+					signal,
+				);
+				if (fallback.ok) {
+					result = fallback;
+					usedRoute = "still";
+				}
+			}
+
+			if (!result.ok) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: `omni_file_enquire: engine refused ${filename} (${mime}): ${result.message}`,
+						},
+					],
+					details: { path, mime, route, status: result.status },
+					isError: true,
+				};
+			}
+
+			let text = result.text;
+			let keys: string | null = null;
+			if (MOTION_ROUTES.has(route)) {
+				const stripped = stripKeyTrailer(text);
+				text = stripped.text;
+				keys = stripped.keys;
+			}
+			if (keys) {
+				text += `\n\n[Load-bearing visuals at ${keys} — call omni_file_slides with at:"${keys}" to see them.]`;
+			}
+
+			return {
+				content: [{ type: "text", text }],
+				details: { path, mime, route: usedRoute, keys, usage: result.usage },
+			};
+		},
+	});
+
+	// --- flow B: the visuals themselves -----------------------------------
+
+	pi.registerTool({
+		name: "omni_file_slides",
+		label: "Omni File Slides",
+		description: [
+			"Return the actual frames or pages of a video/GIF/PDF as images, so the",
+			"session can see them directly. Use after omni_file_enquire: its KEY",
+			"line names the load-bearing moments/pages. Extract locally with ffmpeg",
+			"(video/GIF) or pdftoppm (PDF); at most 6 images, <= 768 px per side.",
+			"Requires the session model to accept image input; omni_file_enquire's",
+			"text answer works without it.",
+		].join("\n"),
+		promptSnippet: "extract key frames/pages from a video or PDF as images",
+		parameters: Type.Object({
+			path: Type.String({ description: "Path to the video/GIF/PDF/image file." }),
+			at: Type.Optional(
+				Type.String({
+					description:
+						"Comma-separated timestamps in seconds for video/GIF (e.g. \"1.2,3.4\"), " +
+						"or page numbers for PDF (e.g. \"2,5\").",
+				}),
+			),
+			count: Type.Optional(
+				Type.Number({
+					description: "Number of evenly sampled frames/pages when `at` is not given. Default 4, capped at 6.",
+				}),
+			),
+		}),
+
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const modelInput = (ctx.model as { input?: string[] } | undefined)?.input;
+			if (!modelInput?.includes("image")) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: `omni_file_slides: the session model (${ctx.model?.id ?? "unknown"}) cannot see images. ` +
+								"Use omni_file_enquire instead — its text answer works without image input.",
+						},
+					],
+					details: { path: params.path, gated: true },
+					isError: true,
+				};
+			}
+
+			const path = params.path;
+			let buf: Buffer;
+			try {
+				buf = readFileSync(path);
+			} catch (err) {
+				return {
+					content: [{ type: "text", text: `omni_file_slides: cannot read ${path}: ${(err as Error).message}` }],
+					details: { path },
+					isError: true,
+				};
+			}
+			const mime = sniffMime(path, buf.subarray(0, 16));
+			const route = routeFor(mime);
+			const filename = basename(path);
+			const tmp = mkdtempSync(join(tmpdir(), "omni-slides-"));
+
+			try {
+				// Still image: passthrough (rarely useful; allowed for symmetry).
+				if (route === "still") {
+					return {
+						content: [
+							{ type: "text", text: `${filename} (passthrough):` },
+							{ type: "image", data: buf.toString("base64"), mimeType: mime },
+						],
+						details: { path, mime, route, slides: 1 },
+					};
+				}
+
+				const count = Math.min(MAX_SLIDES, Math.max(1, Math.floor(params.count ?? 4)));
+				let labels: string[] = [];
+				let outputs: string[] = [];
+
+				if (route === "video" || route === "webp") {
+					const ffmpeg = await bin("ffmpeg");
+					if (params.at) {
+						labels = params.at.split(",").map((s) => s.trim()).filter(Boolean);
+						for (const [i, t] of labels.entries()) {
+							const out = join(tmp, `frame-${i}.png`);
+							await execFileAsync(
+								ffmpeg,
+								["-ss", t, "-i", path, "-frames:v", "1",
+								 "-vf", `scale=${SLIDE_MAX_PX}:${SLIDE_MAX_PX}:force_original_aspect_ratio=decrease`,
+								 "-y", out],
+								{ timeout: EXTRACT_TIMEOUT_MS },
+							);
+							outputs.push(out);
+						}
+					} else {
+						const duration = await probeDuration(path);
+						if (duration === undefined) {
+							return {
+								content: [{ type: "text", text: `omni_file_slides: cannot determine duration of ${filename}; pass explicit timestamps via \`at\`.` }],
+								details: { path, mime, route },
+								isError: true,
+							};
+						}
+						for (let i = 0; i < count; i++) {
+							const t = duration * ((i + 0.5) / count);
+							labels.push(`${t.toFixed(1)}s`);
+							const out = join(tmp, `frame-${i}.png`);
+							await execFileAsync(
+								ffmpeg,
+								["-ss", t.toFixed(3), "-i", path, "-frames:v", "1",
+								 "-vf", `scale=${SLIDE_MAX_PX}:${SLIDE_MAX_PX}:force_original_aspect_ratio=decrease`,
+								 "-y", out],
+								{ timeout: EXTRACT_TIMEOUT_MS },
+							);
+							outputs.push(out);
+						}
+					}
+				} else if (mime === "application/pdf") {
+					const pdftoppm = await bin("pdftoppm");
+					const pages = params.at
+						? params.at.split(",").map((s) => Number.parseInt(s.trim(), 10)).filter((n) => Number.isFinite(n) && n > 0)
+						: await evenlySpacedPages(path, count);
+					if (pages.length === 0) {
+						return {
+							content: [{ type: "text", text: `omni_file_slides: no valid pages parsed for ${filename}.` }],
+							details: { path, mime, route },
+							isError: true,
+						};
+					}
+					for (const [i, page] of pages.slice(0, MAX_SLIDES).entries()) {
+						labels.push(`page ${page}`);
+						const out = join(tmp, `page-${i}`);
+						await execFileAsync(
+							pdftoppm,
+							["-f", String(page), "-l", String(page), "-r", "96", "-png", "-singlefile", path, out],
+							{ timeout: EXTRACT_TIMEOUT_MS },
+						);
+						outputs.push(`${out}.png`);
+					}
+				} else {
+					return {
+						content: [
+							{ type: "text", text: `omni_file_slides: ${filename} (${mime}) is not a video, GIF, or PDF — nothing to extract. Use omni_file_enquire to ask about it.` },
+						],
+						details: { path, mime, route },
+						isError: true,
+					};
+				}
+
+				const images = outputs
+					.filter((f) => {
+						try {
+							statSync(f);
+							return true;
+						} catch {
+							return false;
+						}
+					})
+					.map((f) => ({
+						type: "image" as const,
+						data: readFileSync(f).toString("base64"),
+						mimeType: "image/png",
+					}));
+
+				if (images.length === 0) {
+					return {
+						content: [{ type: "text", text: `omni_file_slides: extraction produced no images for ${filename}.` }],
+						details: { path, mime, route },
+						isError: true,
+					};
+				}
+
+				const kind = route === "video" || route === "webp" ? "frames" : "pages";
+				return {
+					content: [
+						{ type: "text", text: `${kind === "frames" ? "Frames" : "Pages"} of ${filename} at ${labels.join(", ")}:` },
+						...images,
+					],
+					details: { path, mime, route, labels, slides: images.length },
+				};
+			} catch (err) {
+				return {
+					content: [
+						{ type: "text", text: `omni_file_slides: extraction failed for ${filename}: ${(err as Error).message}` },
+					],
+					details: { path, mime, route },
+					isError: true,
+				};
+			} finally {
+				rmSync(tmp, { recursive: true, force: true });
+			}
+		},
+	});
+}
+
+// ---------------------------------------------------------------------------
+// Extraction helpers
+// ---------------------------------------------------------------------------
+
+/** Media duration in seconds via ffprobe, or undefined if unobtainable. */
+async function probeDuration(path: string): Promise<number | undefined> {
+	try {
+		const ffprobe = await bin("ffprobe");
+		const { stdout } = await execFileAsync(
+			ffprobe,
+			["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+			{ timeout: EXTRACT_TIMEOUT_MS },
+		);
+		const d = Number.parseFloat(stdout.trim());
+		return Number.isFinite(d) && d > 0 ? d : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Total page count via pdfinfo (ships with poppler-utils), evenly sampled. */
+async function evenlySpacedPages(path: string, count: number): Promise<number[]> {
+	let pages = 0;
+	try {
+		// pdfinfo lives next to pdftoppm in poppler-utils.
+		const pdftoppm = await bin("pdftoppm");
+		const pdfinfo = pdftoppm.replace(/pdftoppm$/, "pdfinfo");
+		const { stdout } = await execFileAsync(pdfinfo, [path], { timeout: EXTRACT_TIMEOUT_MS });
+		const match = stdout.match(/^Pages:\s+(\d+)/m);
+		if (match) pages = Number.parseInt(match[1], 10);
+	} catch {
+		// fall through: without a page count, fall back to page 1 only
+	}
+	if (pages <= 0) return [1];
+	const n = Math.min(count, MAX_SLIDES, pages);
+	const out: number[] = [];
+	for (let i = 0; i < n; i++) {
+		out.push(Math.max(1, Math.round(pages * ((i + 0.5) / n))));
+	}
+	return out;
+}
