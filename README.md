@@ -119,8 +119,10 @@ Server side: the pdfium prefix build + `-DRAD_PDFIUM_DIR` live in
 
 ## Reference documents
 
-- `radiance-video-findings.md` — the wire measurements this is built on
-  (`video_url` vs `image_url`, token/latency anatomy, `reasoning_effort`).
+- `dev_temp/radiance-video-findings.md` — the wire measurements this is
+  built on (`video_url` vs `image_url`, token/latency anatomy,
+  `reasoning_effort`). A dev artifact, gitignored: measurements live on
+  the machine that ran them, not in the repo.
 
 ## Limitations
 

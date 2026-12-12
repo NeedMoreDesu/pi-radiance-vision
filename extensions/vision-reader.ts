@@ -64,7 +64,7 @@
  *   3. PATH lookup (works when the binaries are on the session's PATH)
  *
  * See README.md for usage, wiring, measured costs, and limitations;
- * radiance-video-findings.md holds the wire measurements this is built on.
+ * dev_temp/radiance-video-findings.md holds the wire measurements this is built on.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -180,7 +180,7 @@ function sniffMime(path: string, head: Buffer): string {
 function routeFor(mime: string): Route {
 	if (mime.startsWith("video/")) return "video";
 	// Motion belongs on the video_url path: image_url flattens animated
-	// input to its first frame (verified — see radiance-video-findings.md).
+	// input to its first frame (verified — see dev_temp/radiance-video-findings.md).
 	if (mime === "image/gif") return "video";
 	// Animated webp is tried on the video path first; image_url is the
 	// fallback if the engine refuses it (handled in enquire).
@@ -234,7 +234,7 @@ async function postChat(
 				stream: false,
 				// Radiance dials thinking per request; pi's session thinking
 				// level does not reach this raw fetch, so the tool param sets
-				// it explicitly (default: minimal — see radiance-video-findings.md:
+				// it explicitly (default: minimal — see dev_temp/radiance-video-findings.md:
 				// ~90 % of xhigh's quality at ~55 % of the time).
 				...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
 			}),
