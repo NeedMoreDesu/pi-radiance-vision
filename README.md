@@ -111,6 +111,10 @@ pi -e /path/to/pi-radiance-vision/extensions/vision-reader.ts
 
 Then ask the session to `vision_file_enquire` a file.
 
+This repo ships a minimal `flake.nix` (no outputs), so it can be consumed
+as a flake input: link `extensions/vision-reader.ts` straight from the
+input's store path.
+
 ## Limitations
 
 - Media understanding requires an engine that speaks the Radiance part
