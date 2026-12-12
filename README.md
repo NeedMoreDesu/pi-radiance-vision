@@ -13,7 +13,7 @@ so the extension can be developed and tested standalone.
 
 | File | What |
 | --- | --- |
-| `extensions/omni-reader.ts` | The extension: `omni_file_enquire` (flow A), `omni_file_slides` (flow B), `omni_file_full_ingest` (context-resident media + provider-boundary rewrite). |
+| `extensions/omni-reader.ts` | The extension: `omni_file_enquire` (flow A), `omni_file_slides` (flow B; source-resolution frames/pages by default, optional `maxPx` longest-side cap), `omni_file_full_ingest` (context-resident media + provider-boundary rewrite). |
 | `PLAN.md` | Original design plan, evidence, and the implementation checklist (server-side items included). |
 | `radiance-video-findings.md` | Measurements this is built on: `video_url` vs `image_url`, token/latency anatomy, `reasoning_effort`. |
 

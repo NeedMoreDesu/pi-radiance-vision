@@ -78,8 +78,6 @@ const DEFAULT_BASE_URL = "http://127.0.0.1:8092/v1";
 const MAX_BODY_MIB = 400;
 /** Hard cap on returned image blocks from omni_file_slides. */
 const MAX_SLIDES = 6;
-/** Longest side of an extracted frame/page, in px. */
-const SLIDE_MAX_PX = 768;
 /** exec timeout for local frame/page extraction. */
 const EXTRACT_TIMEOUT_MS = 60_000;
 
@@ -528,7 +526,9 @@ export default async function (pi: ExtensionAPI) {
 			"Return the actual frames or pages of a video/GIF/PDF as images, so the",
 			"session can see them directly. Use after omni_file_enquire: its KEY",
 			"line names the load-bearing moments/pages. Extract locally with ffmpeg",
-			"(video/GIF) or pdftoppm (PDF); at most 6 images, <= 768 px per side.",
+			"(video/GIF, at source resolution) or pdftoppm (PDF, 96 dpi ≈ print",
+			"size); at most 6 images. Pass maxPx to cap the longest side when the",
+			"resident token cost matters (vision tokens scale with pixels).",
 			"Requires the session model to accept image input; omni_file_enquire's",
 			"text answer works without it.",
 		].join("\n"),
@@ -545,6 +545,12 @@ export default async function (pi: ExtensionAPI) {
 			count: Type.Optional(
 				Type.Number({
 					description: "Number of evenly sampled frames/pages when `at` is not given. Default 4, capped at 6.",
+				}),
+			),
+			maxPx: Type.Optional(
+				Type.Number({
+					description:
+						"Optional cap on the longest side in pixels (never upscales). Omitted = original resolution (PDF pages render at 96 dpi). Smaller values shrink the per-turn token cost: e.g. 768 ≈ 500 tokens/image, 1280 ≈ 1300.",
 				}),
 			),
 		}),
@@ -594,6 +600,13 @@ export default async function (pi: ExtensionAPI) {
 				}
 
 				const count = Math.min(MAX_SLIDES, Math.max(1, Math.floor(params.count ?? 4)));
+				// Optional longest-side cap; omitted = source resolution (PDF
+				// pages always render at 96 dpi, then get capped if asked).
+				const cap =
+					typeof params.maxPx === "number" && Number.isFinite(params.maxPx) && params.maxPx > 0
+						? Math.floor(params.maxPx)
+						: undefined;
+				const scaleVf = cap ? `scale=min(iw\\,${cap}):min(ih\\,${cap}):force_original_aspect_ratio=decrease` : undefined;
 				let labels: string[] = [];
 				let outputs: string[] = [];
 
@@ -606,7 +619,7 @@ export default async function (pi: ExtensionAPI) {
 							await execFileAsync(
 								ffmpeg,
 								["-ss", t, "-i", path, "-frames:v", "1",
-								 "-vf", `scale=${SLIDE_MAX_PX}:${SLIDE_MAX_PX}:force_original_aspect_ratio=decrease`,
+								 ...(scaleVf ? ["-vf", scaleVf] : []),
 								 "-y", out],
 								{ timeout: EXTRACT_TIMEOUT_MS },
 							);
@@ -628,7 +641,7 @@ export default async function (pi: ExtensionAPI) {
 							await execFileAsync(
 								ffmpeg,
 								["-ss", t.toFixed(3), "-i", path, "-frames:v", "1",
-								 "-vf", `scale=${SLIDE_MAX_PX}:${SLIDE_MAX_PX}:force_original_aspect_ratio=decrease`,
+								 ...(scaleVf ? ["-vf", scaleVf] : []),
 								 "-y", out],
 								{ timeout: EXTRACT_TIMEOUT_MS },
 							);
@@ -655,7 +668,19 @@ export default async function (pi: ExtensionAPI) {
 							["-f", String(page), "-l", String(page), "-r", "96", "-png", "-singlefile", path, out],
 							{ timeout: EXTRACT_TIMEOUT_MS },
 						);
-						outputs.push(`${out}.png`);
+						if (scaleVf) {
+							// Downscale the rendered page to the requested cap.
+							const ffmpeg = await bin("ffmpeg");
+							const capped = `${out}-cap.png`;
+							await execFileAsync(
+								ffmpeg,
+								["-i", `${out}.png`, "-vf", scaleVf, "-y", capped],
+								{ timeout: EXTRACT_TIMEOUT_MS },
+							);
+							outputs.push(capped);
+						} else {
+							outputs.push(`${out}.png`);
+						}
 					}
 				} else {
 					return {
