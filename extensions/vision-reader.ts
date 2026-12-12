@@ -229,7 +229,7 @@ async function postChat(
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify({
 				// `model` is omitted on purpose: Radiance serves one model and
-				// resolves the default itself (see PLAN.md).
+				// resolves the default itself (see README.md).
 				messages: [{ role: "user", content }],
 				stream: false,
 				// Radiance dials thinking per request; pi's session thinking
