@@ -35,6 +35,17 @@
  *     Requires the session model to accept image input; degrades with a
  *     clear message otherwise. Flow A's answer still works without it.
  *
+ *   omni_file_full_ingest  (context-resident media, Radiance-scoped)
+ *     Puts the file itself into the session context once, instead of
+ *     answering per question: for a file the user will ask many questions
+ *     about, enquire re-reads it on every enquire, while ingest pays the
+ *     media cost once and keeps it in context. The bytes ride as an
+ *     ImageContent block with the real MIME; a scoped
+ *     `before_provider_request` rewriter turns video/GIF parts into
+ *     Radiance `video_url` parts when the request goes to the local
+ *     engine, and swaps them for an explanatory text placeholder when it
+ *     goes anywhere else (other providers cannot receive video).
+ *
  * Binary paths (ffmpeg, ffprobe, pdftoppm): resolved from, in order,
  *   1. `PI_OMNI_FFMPEG` / `PI_OMNI_FFPROBE` / `PI_OMNI_PDFTOPPM` env vars
  *   2. `omni-bin.ts` next to this file, or `~/.pi/agent/omni-bin.ts` — the
@@ -268,6 +279,52 @@ function stripKeyTrailer(text: string): { text: string; keys: string | null } {
 	const match = text.match(/\n[ \t]*KEY:[ \t]*([^\n]+)[ \t]*$/);
 	if (!match || match.index === undefined) return { text, keys: null };
 	return { text: text.slice(0, match.index).trimEnd(), keys: match[1].trim() };
+}
+
+// ---------------------------------------------------------------------------
+// Radiance scoping (ingest path)
+// ---------------------------------------------------------------------------
+
+/** MIMEs that must reach the engine as `video_url`, not `image_url`. */
+const MOTION_MIME_RE = /^(video\/|image\/gif$)/;
+
+function modelEndpointUrl(ctx: unknown): string | undefined {
+	const model = (ctx as { model?: { baseUrl?: unknown; provider?: unknown } } | undefined)?.model;
+	if (typeof model?.baseUrl === "string") return model.baseUrl;
+	try {
+		const provider = (ctx as any)?.modelRegistry?.getProvider?.(model?.provider);
+		if (typeof provider?.baseUrl === "string") return provider.baseUrl;
+	} catch {
+		// no provider resolution available
+	}
+	return undefined;
+}
+
+/** Same identification as status-line.ts: local endpoint on port 8092, or a provider naming Radiance. */
+function isRadianceCtx(ctx: unknown): boolean {
+	const url = modelEndpointUrl(ctx);
+	if (url) {
+		try {
+			const parsed = new URL(url);
+			const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+			const local =
+				host === "localhost" || host === "::1" || host === "0.0.0.0" ||
+				host.startsWith("127.") || host.endsWith(".localhost");
+			return local && parsed.port === "8092";
+		} catch {
+			return false;
+		}
+	}
+	const provider = (ctx as any)?.model?.provider;
+	const id = typeof provider === "string" ? provider : (provider?.id ?? provider?.name ?? "");
+	return /radiance/i.test(String(id));
+}
+
+function providerLabel(ctx: unknown): string {
+	const model = (ctx as { model?: { id?: string; provider?: unknown } } | undefined)?.model;
+	const provider = model?.provider;
+	const name = typeof provider === "string" ? provider : (provider?.id ?? provider?.name ?? "the provider");
+	return `${name}/${model?.id ?? "unknown"}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -620,6 +677,144 @@ export default async function (pi: ExtensionAPI) {
 				rmSync(tmp, { recursive: true, force: true });
 			}
 		},
+	});
+
+	// --- context-resident media: ingest once, ask many ---------------------
+
+	pi.registerTool({
+		name: "omni_file_full_ingest",
+		label: "Omni File Full Ingest",
+		description: [
+			"Fully load a media file (video, animated GIF, still image) into the",
+			"current session context, once. Use this when the user plans to ask",
+			"several questions about the same file: omni_file_enquire has to",
+			'"read" the file again on every enquire, while ingest is a one-time '
+			+ "action — but it costs context: the file is re-sent with every "
+			+ "request from now on. For a single question, prefer "
+			+ "omni_file_enquire.",
+			"Video/GIF motion is only preserved on the local Radiance engine "
+			+ "(port 8092); requests to other providers replace the clip with a "
+			+ "text explanation instead of attaching it. Still images work on any "
+			+ "image-capable provider. PDFs and text files are not ingestible — "
+			+ "use omni_file_enquire (documents) or the built-in read (text/code).",
+		].join("\n"),
+		promptSnippet: "load a video/GIF/image into the session context once, for repeated questions about it",
+		promptGuidelines: [
+			"Use omni_file_full_ingest only when the user will ask multiple questions about the same video/GIF/image: it loads the file into context permanently (re-sent every turn), while omni_file_enquire re-reads the file per question at no lasting context cost.",
+		],
+		parameters: Type.Object({
+			path: Type.String({ description: "Path to the video/GIF/image file." }),
+		}),
+
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const path = params.path;
+			let buf: Buffer;
+			try {
+				const stat = statSync(path);
+				if (!stat.isFile()) {
+					return { content: [{ type: "text", text: `omni_file_full_ingest: ${path} is not a regular file.` }], details: { path } };
+				}
+				buf = readFileSync(path);
+			} catch (err) {
+				return {
+					content: [{ type: "text", text: `omni_file_full_ingest: cannot read ${path}: ${(err as Error).message}` }],
+					details: { path },
+				};
+			}
+
+			const mime = sniffMime(path, buf.subarray(0, 16));
+			const still = mime === "image/png" || mime === "image/jpeg" || mime === "image/webp" || mime === "image/bmp";
+			const motion = MOTION_MIME_RE.test(mime);
+			if (!motion && !still) {
+				return {
+					content: [
+						{
+							type: "text",
+							text:
+								`omni_file_full_ingest: ${basename(path)} (${mime}) is not ingestible media. ` +
+								"Documents (PDF) go through omni_file_enquire — the engine caches document content, " +
+								"so repeated enquires do not re-render pages; text/code files belong to the built-in read tool.",
+						},
+					],
+					details: { path, mime },
+					isError: true,
+				};
+			}
+
+			const b64 = buf.toString("base64");
+			if (b64.length > MAX_BODY_MIB * 1024 * 1024) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: `omni_file_full_ingest: ${basename(path)} is too large to inline (base64 would exceed ${MAX_BODY_MIB} MiB).`,
+						},
+					],
+					details: { path, mime },
+					isError: true,
+				};
+			}
+
+			const radiance = isRadianceCtx(ctx);
+			const sizeMiB = (buf.length / (1024 * 1024)).toFixed(1);
+			const header = motion
+				? `Ingested ${basename(path)} (${mime}, ${sizeMiB} MiB) into the session context. It is re-sent with every request from now on: on the local Radiance engine it arrives as video (motion preserved); on other providers it is replaced by a placeholder explaining the omission. This session's model is ${providerLabel(ctx)}${radiance ? " (Radiance — motion preserved)." : " — NOT Radiance: video/GIF motion will NOT reach it; use omni_file_enquire for understanding here."}`
+				: `Ingested ${basename(path)} (${mime}, ${sizeMiB} MiB) into the session context as a still image. It is re-sent with every request from now on and works on any image-capable provider.`;
+
+			return {
+				content: [
+					{ type: "text", text: header },
+					// The real MIME rides along: the provider-boundary rewriter
+					// turns video/GIF data URLs into Radiance `video_url` parts
+					// (or placeholders elsewhere).
+					{ type: "image", data: b64, mimeType: mime },
+				],
+				details: { path, mime, sizeBytes: buf.length, motion, radiance },
+			};
+		},
+	});
+
+	// --- provider-boundary rewrite for ingested media ----------------------
+	//
+	// Ingested video/GIF sits in the session as an ImageContent block with a
+	// video MIME, which pi serializes as an `image_url` data URL. On Radiance
+	// that must become a `video_url` part (the motion path); on any other
+	// provider it would be rejected or misread, so it becomes a text
+	// placeholder instead. Scoped to the openai-completions shape
+	// (`messages[].content[].image_url.url`); other API shapes pass through
+	// untouched and pi's own handling applies.
+	pi.on("before_provider_request", (event, ctx) => {
+		const payload = event.payload as
+			| { messages?: Array<{ content?: unknown }> }
+			| undefined;
+		const messages = payload?.messages;
+		if (!Array.isArray(messages)) return;
+		const radiance = isRadianceCtx(ctx);
+		const label = providerLabel(ctx);
+		let changed = false;
+		for (const msg of messages) {
+			const content = msg?.content;
+			if (!Array.isArray(content)) continue;
+			for (let i = 0; i < content.length; i++) {
+				const part = content[i] as { type?: string; image_url?: { url?: string } } | null;
+				const url = part?.type === "image_url" ? part.image_url?.url : undefined;
+				if (typeof url !== "string") continue;
+				const declared = /^data:([^;,]+)/.exec(url)?.[1];
+				if (!declared || !MOTION_MIME_RE.test(declared)) continue;
+				changed = true;
+				if (radiance) {
+					content[i] = { type: "video_url", video_url: { url } };
+				} else {
+					content[i] = {
+						type: "text",
+						text:
+							`[An ingested ${declared} file was omitted from this request: ${label} cannot receive video. ` +
+								"The clip stays in the session for Radiance-served models; use omni_file_enquire for a text description of it here.]",
+					};
+				}
+			}
+		}
+		if (changed) return payload;
 	});
 }
 

@@ -13,7 +13,7 @@ so the extension can be developed and tested standalone.
 
 | File | What |
 | --- | --- |
-| `extensions/omni-reader.ts` | The extension: `omni_file_enquire` (flow A) and `omni_file_slides` (flow B). |
+| `extensions/omni-reader.ts` | The extension: `omni_file_enquire` (flow A), `omni_file_slides` (flow B), `omni_file_full_ingest` (context-resident media + provider-boundary rewrite). |
 | `PLAN.md` | Original design plan, evidence, and the implementation checklist (server-side items included). |
 | `radiance-video-findings.md` | Measurements this is built on: `video_url` vs `image_url`, token/latency anatomy, `reasoning_effort`. |
 
@@ -69,7 +69,30 @@ test, token/latency notes) is still open — see `PLAN.md`.
 
 ## Status
 
-- [x] Extension implemented (flow A + flow B)
+- [x] Extension implemented (flow A + flow B + full ingest)
 - [x] nixos_config wiring (`home/pi.nix`: symlink, omni-bin.ts, packages)
 - [x] Server side: pdfium + `documents: true` (verified present in config/store)
 - [ ] Smoke tests against the live engine (see `PLAN.md` checklist)
+
+## The ingest tier (native-ish video, Radiance-scoped)
+
+`omni_file_full_ingest` puts the file itself into the session context once —
+for a file the user will ask many questions about, enquire re-reads it per
+question, while ingest pays the media cost once (~800 prompt tokens for a
+clip, mostly prefix-cached on resend) and keeps it resident. The bytes ride
+as an `ImageContent` block with the real MIME; pi's normal image machinery
+stores and resends them. A `before_provider_request` rewriter (scoped to the
+openai-completions shape) then:
+
+- on Radiance (localhost:8092): converts video/GIF `image_url` parts into
+  `video_url` parts — the engine's motion path;
+- on any other provider: swaps them for a text placeholder explaining the
+  omission (and points at enquire), since those APIs cannot receive video.
+
+Still images pass through untouched and work on any image-capable provider.
+PDFs/text are refused with guidance (the engine's document cache already
+makes repeated enquires cheap for documents).
+
+Known open questions for the live test: how pi serializes a video-MIME
+ImageContent (assumed `image_url` data URL), TUI rendering of the part, and
+compaction behavior with large resident media.
