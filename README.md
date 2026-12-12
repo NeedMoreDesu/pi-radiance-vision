@@ -82,7 +82,9 @@ question, while ingest pays the cost once and keeps it resident:
 
 - **video** rides as-is;
 - **GIFs are transcoded to MP4** (ffmpeg), so they ride the verified video
-  route end to end — and shrink (a 3.4 MiB GIF became 0.2 MiB);
+  route end to end — and shrink (a 3.4 MiB GIF became 0.2 MiB). Single-
+  frame GIFs are detected via ffprobe frame count and treated as stills
+  (first frame as PNG), keeping the still-image advantages;
 - **motion media (video/GIF) uses the marker path** like native PDFs: the
   bytes live in the extension's memory, only a ~450-char marker rides in
   context, and the rewriter injects the `video_url` part at Radiance

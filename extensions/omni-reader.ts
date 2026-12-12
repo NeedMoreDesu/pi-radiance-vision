@@ -16,7 +16,10 @@
  *     lets the engine adjudicate the rest:
  *       video/*, image/gif, animated webp  -> `video_url` part
  *                                              (motion path; `image_url`
- *                                              would flatten to one frame)
+ *                                              would flatten to one frame;
+ *                                              single-frame GIFs are
+ *                                              detected via ffprobe and
+ *                                              routed as stills)
  *       image/png|jpeg|webp|bmp            -> `image_url` part
  *       everything else                    -> `file` part
  *     The engine does the real dispatch on the file path (PDF -> per-page
@@ -419,7 +422,12 @@ export default async function (pi: ExtensionAPI) {
 			}
 
 			const mime = sniffMime(path, buf.subarray(0, 16));
-			const route = routeFor(mime);
+			let route = routeFor(mime);
+			// A single-frame GIF is a still: the image_url path is cheaper and
+			// the engine just sees one frame either way.
+			if (mime === "image/gif" && (await countMediaFrames(path)) === 1) {
+				route = "still";
+			}
 			const filename = basename(path);
 			const b64 = buf.toString("base64");
 			if (b64.length > MAX_BODY_MIB * 1024 * 1024) {
@@ -711,8 +719,9 @@ export default async function (pi: ExtensionAPI) {
 		label: "Omni File Full Ingest",
 		description: [
 			"Fully load a file into the current session context, once: video,",
-			"animated GIF (transcoded to MP4), still image, PDF (rendered as page",
-			"images), or text/code file. Use this when the user plans to ask",
+			"animated GIF (transcoded to MP4; single-frame GIFs become still",
+			"images), still image, PDF (native on Radiance, else page images),",
+			"or text/code file. Use this when the user plans to ask",
 			"several questions about the same file: omni_file_enquire has to",
 			'"read" the file again on every enquire, while ingest is a one-time '
 			+ "action — but it costs context: the file is re-sent with every "
@@ -878,6 +887,27 @@ export default async function (pi: ExtensionAPI) {
 			// requests and a placeholder elsewhere. This keeps multi-MB
 			// base64 out of the session file entirely and sidesteps whatever
 			// pi's image pipeline does with video MIMEs.
+			//
+			// Single-frame GIFs are stills, not motion: ingest the first frame
+			// as PNG so the still-image advantages (cross-provider,
+			// restart-safe, cheap) apply.
+			if (mime === "image/gif" && (await countMediaFrames(path)) === 1) {
+				const png = await gifFirstFramePng(path);
+				if (png) {
+					const b64 = png.toString("base64");
+					if (b64.length <= MAX_BODY_MIB * 1024 * 1024) {
+						return {
+							content: [
+								{ type: "text", text: `Ingested ${name} (single-frame GIF, first frame as PNG, ${(png.length / 1024).toFixed(0)} KiB) into the session context as a still image. It is re-sent with every request from now on and works on any image-capable provider.` },
+								{ type: "image", data: b64, mimeType: "image/png" },
+							],
+							details: { path, mime, payloadMime: "image/png", stillGif: true },
+						};
+					}
+				}
+				// ffprobe/PNG extraction unavailable: fall through to the
+				// motion path, which handles any GIF.
+			}
 			let payload: Buffer = buf;
 			let payloadMime = mime;
 			let transcoded = false;
@@ -1108,6 +1138,37 @@ function looksTextual(path: string, buf: Buffer): boolean {
 	const ext = extname(path).toLowerCase().replace(/^\./, "");
 	if (INGEST_TEXT_EXTS.has(ext)) return true;
 	return !buf.subarray(0, 8192).includes(0);
+}
+
+/** Decoded frame count via ffprobe, or undefined if unobtainable. */
+async function countMediaFrames(path: string): Promise<number | undefined> {
+	try {
+		const ffprobe = await bin("ffprobe");
+		const { stdout } = await execFileAsync(ffprobe, [
+			"-v", "error", "-select_streams", "v:0", "-count_frames",
+			"-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", path,
+		], { timeout: EXTRACT_TIMEOUT_MS });
+		const n = parseInt(stdout.trim(), 10);
+		return Number.isFinite(n) ? n : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** First frame of a GIF as PNG, or undefined on failure. */
+async function gifFirstFramePng(path: string): Promise<Buffer | undefined> {
+	let dir: string | undefined;
+	try {
+		const ffmpeg = await bin("ffmpeg");
+		dir = mkdtempSync(join(tmpdir(), "omni-ingest-"));
+		const out = join(dir, "still.png");
+		await execFileAsync(ffmpeg, ["-i", path, "-frames:v", "1", "-y", out], { timeout: EXTRACT_TIMEOUT_MS });
+		return readFileSync(out);
+	} catch {
+		return undefined;
+	} finally {
+		if (dir) rmSync(dir, { recursive: true, force: true });
+	}
 }
 
 /** Media duration in seconds via ffprobe, or undefined if unobtainable. */
