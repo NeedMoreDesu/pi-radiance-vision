@@ -43,8 +43,11 @@ renders it on demand (cached per recipe) and injects it as `image_url`
 parts on every request. Source resolution by default, optional `maxPx`
 caps the longest side (never upscales). Nothing binary sits in context or
 the session file, and slides survive a pi restart by re-rendering from
-the file on disk. Gated on the session model accepting image input;
-degrades with a clear message otherwise.
+the file on disk. In the TUI a custom `renderResult` draws those
+frames/pages inline (respecting `terminal.showImages`) from the same
+render cache, so the marker never appears as raw text; ingested PDF page
+images render the same way. Gated on the session model accepting image
+input; degrades with a clear message otherwise.
 
 ### `vision_file_full_ingest`
 

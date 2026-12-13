@@ -82,6 +82,7 @@ import { execFile } from "node:child_process";
 import { basename, extname, join, resolve } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { promisify } from "node:util";
+import { Container, Image as TuiImage, Spacer, Text } from "@earendil-works/pi-tui";
 
 const execFileAsync = promisify(execFile);
 
@@ -356,17 +357,39 @@ const SLIDES_MARKER_RE = /\[vision-slides:([A-Za-z0-9_-]+):([fp]):([0-9.,~]+)\]/
  * for the life of the session.
  */
 const deriveCache = new Map<string, Promise<string[] | undefined>>();
+/**
+ * Resolved render results, mirrored out of `deriveCache` for *synchronous*
+ * access: the TUI renderer cannot await a promise, so it reads finished
+ * images from here and re-renders itself (via `context.invalidate()`) while
+ * a render is still in flight. Same array object the promise resolves to —
+ * no extra copy of the image bytes.
+ */
+const deriveResultCache = new Map<string, string[]>();
+/**
+ * Keys whose render failed (file moved, binary missing, empty output). The
+ * TUI shows a static note for these instead of re-triggering a render on
+ * every re-render, which would otherwise loop. Cleared if a later render of
+ * the same key succeeds.
+ */
+const deriveFailed = new Set<string>();
 
 function cachedDerive(key: string, render: () => Promise<string[]>): Promise<string[] | undefined> {
 	let pending = deriveCache.get(key);
 	if (!pending) {
 		pending = render().then(
 			(b64s) => {
-				if (!b64s || b64s.length === 0) deriveCache.delete(key);
+				if (!b64s || b64s.length === 0) {
+					deriveCache.delete(key);
+					deriveFailed.add(key);
+					return b64s;
+				}
+				deriveResultCache.set(key, b64s);
+				deriveFailed.delete(key);
 				return b64s;
 			},
 			() => {
 				deriveCache.delete(key);
+				deriveFailed.add(key);
 				return undefined;
 			},
 		);
@@ -377,6 +400,133 @@ function cachedDerive(key: string, render: () => Promise<string[]>): Promise<str
 
 function cachedRenderedPages(path: string, first: number, last: number, dpi: number): Promise<string[] | undefined> {
 	return cachedDerive(`${path}:${first}-${last}@${dpi}`, () => renderPagesPngB64(path, first, last, dpi));
+}
+
+/**
+ * Synchronous peek at a finished render for a derive key, or undefined while
+ * it is still in flight or has failed. The TUI renderer uses this because it
+ * cannot await; in-flight keys are re-rendered via `context.invalidate()`.
+ */
+function peekDerive(key: string): string[] | undefined {
+	return deriveResultCache.get(key);
+}
+
+/**
+ * Custom `renderResult` for the marker-emitting tools (`vision_file_slides`,
+ * `vision_file_full_ingest`). The raw tool text carries machine markers
+ * (`[vision-slides:…]`, `[vision-pages:…]`, `[vision-ingest:…]`); this turns
+ * them back into a clean summary plus the derived frames/pages rendered
+ * inline. Renders are shared with the provider-boundary rewriter through the
+ * same `deriveCache`, so a session pays for each (path, recipe) at most once.
+ *
+ * `renderResult` is synchronous, so a render that is not finished yet shows a
+ * placeholder and re-renders itself via `context.invalidate()` once the
+ * ffmpeg/pdftoppm job settles. Failures are tracked in `deriveFailed` so a
+ * broken source shows a static note instead of looping. If anything here
+ * throws, we fall back to a plain text component (pi would otherwise show the
+ * raw marker text).
+ */
+function renderMarkerResult(result: { content?: unknown }, theme: any, context: any) {
+	const parts = Array.isArray(result?.content) ? (result.content as Array<Record<string, unknown>>) : [];
+	const fullText = parts
+		.filter((c) => c?.type === "text")
+		.map((c) => (typeof c.text === "string" ? c.text : ""))
+		.join("\n");
+
+	const slides = [...fullText.matchAll(SLIDES_MARKER_RE)];
+	const pages = [...fullText.matchAll(PAGES_MARKER_RE)];
+
+	try {
+		const container = new Container();
+		const isError = (result as { isError?: boolean })?.isError === true;
+
+		// Human-readable labels with every machine marker stripped out.
+		const summary = fullText
+			.replace(SLIDES_MARKER_RE, "")
+			.replace(PAGES_MARKER_RE, "")
+			.replace(INGEST_MARKER_RE, "")
+			.split("\n")
+			.map((l) => l.trim())
+			.filter((l) => l.length > 0)
+			.join("\n");
+		// Error results keep pi's error styling (a custom renderResult owns the
+		// whole row now, so the default error tint would otherwise be lost).
+		if (summary) container.addChild(new Text(isError ? theme.fg("error", summary) : summary, 0, 0));
+
+		if (slides.length === 0 && pages.length === 0) {
+			// No derived visuals (plain text, or an error result): text only.
+			if (!summary) container.addChild(new Text(fullText, 0, 0));
+			return container;
+		}
+
+		// `terminal.showImages: false` opts out of inline images entirely.
+		if (context?.showImages === false) return container;
+
+		const invalidate = () => {
+			try {
+				context?.invalidate?.();
+			} catch {
+				/* stale context (e.g. HTML export) — nothing to re-render */
+			}
+		};
+		const addImages = (b64s: string[]) => {
+			for (const b64 of b64s) {
+				container.addChild(new Spacer(1));
+				try {
+					container.addChild(
+						new TuiImage(b64, "image/png", { fallbackColor: (s: string) => theme.fg("toolOutput", s) }, { maxWidthCells: 60 }),
+					);
+				} catch {
+					container.addChild(new Text("[image]", 0, 0));
+				}
+			}
+		};
+
+		for (const m of slides) {
+			const path = Buffer.from(m[1], "base64url").toString("utf8");
+			const isFrames = m[2] === "f";
+			const [selStr, capStr] = m[3].split("~");
+			const cap = capStr && Number.parseInt(capStr, 10) > 0 ? Number.parseInt(capStr, 10) : undefined;
+			const nums = selStr.split(",").map((s) => Number.parseFloat(s)).filter((n) => Number.isFinite(n));
+			const key = isFrames ? `${path}:f:${selStr}:${cap ?? ""}` : `${path}:p:${selStr}:${cap ?? ""}`;
+			const cached = peekDerive(key);
+			if (cached && cached.length > 0) {
+				addImages(cached);
+			} else if (deriveFailed.has(key)) {
+				container.addChild(new Text(theme.fg("muted", `(could not render ${isFrames ? "frames" : "pages"} from ${basename(path)})`), 0, 0));
+			} else {
+				void cachedDerive(
+					key,
+					isFrames
+						? () => renderSlideFramesB64(path, nums, cap)
+						: () => renderSlidePdfPagesB64(path, nums.map((n) => Math.round(n)), cap),
+				).then(invalidate);
+				container.addChild(new Text(theme.fg("muted", `(rendering ${isFrames ? "frames" : "pages"}…)`), 0, 0));
+			}
+		}
+
+		for (const m of pages) {
+			const path = Buffer.from(m[1], "base64url").toString("utf8");
+			const first = Number.parseInt(m[2], 10);
+			const last = Number.parseInt(m[3], 10);
+			const dpi = Number.parseInt(m[4], 10);
+			const key = `${path}:${first}-${last}@${dpi}`;
+			const cached = peekDerive(key);
+			if (cached && cached.length > 0) {
+				addImages(cached);
+			} else if (deriveFailed.has(key)) {
+				container.addChild(new Text(theme.fg("muted", `(could not render pages from ${basename(path)})`), 0, 0));
+			} else {
+				void cachedRenderedPages(path, first, last, dpi).then(invalidate);
+				container.addChild(new Text(theme.fg("muted", "(rendering pages…)"), 0, 0));
+			}
+		}
+
+		return container;
+	} catch {
+		// Any unexpected renderer failure degrades to the plain text.
+		return new Text(fullText, 0, 0);
+	}
 }
 
 /**
@@ -851,6 +1001,17 @@ export default async function (pi: ExtensionAPI) {
 			const capPart = cap ? `~${cap}` : "";
 			const marker = `[vision-slides:${pathB64}:${routeCode}:${sel.join(",")}${capPart}]`;
 
+			// Pre-warm the render cache (fire-and-forget) so the images are ready
+			// for both the TUI renderer and the provider-boundary rewriter without
+			// either of them paying the ffmpeg/pdftoppm cost synchronously.
+			const renderPath = resolve(path);
+			void cachedDerive(
+				isFrames ? `${renderPath}:f:${sel.join(",")}:${cap ?? ""}` : `${renderPath}:p:${sel.join(",")}:${cap ?? ""}`,
+				isFrames
+					? () => renderSlideFramesB64(renderPath, sel, cap)
+					: () => renderSlidePdfPagesB64(renderPath, sel.map((n) => Math.round(n)), cap),
+			);
+
 			return {
 				content: [
 					{ type: "text", text: `${isFrames ? "Frames" : "Pages"} of ${filename} at ${labels.join(", ")}:\n${marker}` },
@@ -858,6 +1019,7 @@ export default async function (pi: ExtensionAPI) {
 				details: { path, mime, route, labels, slides: sel.length },
 			};
 		},
+		renderResult: (result: { content?: unknown }, _options: unknown, theme: any, context: any) => renderMarkerResult(result, theme, context),
 	});
 
 	// --- context-resident media: ingest once, ask many ---------------------
@@ -1107,6 +1269,7 @@ export default async function (pi: ExtensionAPI) {
 				details: { path, mime, payloadMime, sizeBytes: payload.length, transcoded, radiance, id },
 			};
 		},
+		renderResult: (result: { content?: unknown }, _options: unknown, theme: any, context: any) => renderMarkerResult(result, theme, context),
 	});
 
 	// --- provider-boundary rewrite for ingested media ----------------------
