@@ -41,8 +41,11 @@
  *     Puts the file itself into the session context once, for files the
  *     user will ask many questions about: enquire re-reads per question,
  *     ingest pays once and keeps it resident. Three channels:
- *       - stills ride as ordinary ImageContent (cross-provider,
- *         restart-safe);
+ *       - stills use the *marker path*: the bytes live in this extension's
+ *         memory, only a short `[vision-ingest:<id>]` marker rides in
+ *         context, and the rewriter injects a real `image_url` part on any
+ *         image-capable provider (not just Radiance — `image_url` is the
+ *         universal part);
  *       - text/code files inline as text;
  *       - motion media (video, animated GIF — transcoded to MP4) and
  *         native PDFs use the *marker path*: the bytes live in this
@@ -51,10 +54,12 @@
  *         rewriter injects the real `video_url` / `file` part at Radiance
  *         request time. Off Radiance the marker degrades to an explanatory
  *         text note. A pi restart drops the in-memory bytes (the marker
- *         then explains itself); PDFs additionally carry rendered page
- *         images (100 dpi, first 12 pages) so visual questions work even
- *         after a restart; `textOnly: true` skips the images for a much
- *         cheaper resident footprint.
+ *         then explains itself). PDFs additionally attach rendered page
+ *         images (100 dpi, first 12 pages) via a *self-contained* marker
+ *         that carries the file path: the pages are rendered on demand by
+ *         the rewriter, stay out of context entirely, and are re-rendered
+ *         automatically after a restart; `textOnly: true` skips the images
+ *         for a much cheaper resident footprint.
  *
  * Binary paths (ffmpeg, ffprobe, pdftoppm): resolved from, in order,
  *   1. `PI_VISION_FFMPEG` / `PI_VISION_FFPROBE` / `PI_VISION_PDFTOPPM` env vars
@@ -71,7 +76,7 @@ import { Type } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { readFileSync, statSync, mkdtempSync, rmSync, readdirSync } from "node:fs";
 import { execFile } from "node:child_process";
-import { basename, extname, join } from "node:path";
+import { basename, extname, join, resolve } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { promisify } from "node:util";
 
@@ -307,12 +312,95 @@ const MOTION_MIME_RE = /^(video\/|image\/gif$)/;
  * The base64 never enters the conversation as tokens and never touches the
  * session file — only a small marker does — and the provider-boundary
  * rewriter swaps the marker for a real `video_url` / `file` part when the
- * request goes to Radiance. Lost on pi restart: the marker then degrades to
- * an explanatory note instead of failing the request.
+ * request goes out. Lost on pi restart: the marker then degrades to an
+ * explanatory note instead of failing the request. (Stills ride as ordinary
+ * ImageContent instead — first-class content, same shape as `read` output;
+ * derived frames/pages travel as self-contained links instead.)
  */
 const ingestStore = new Map<string, { filename: string; mime: string; b64: string; kind: "pdf" | "video" }>();
 
 const INGEST_MARKER_RE = /\[vision-ingest:([a-z0-9]+)\]/g;
+
+/**
+ * Self-contained marker for ingested PDF page images:
+ * `[vision-pages:<base64url(path)>:<first>-<last>@<dpi>]`. The path rides
+ * *inside* the marker, so the pages can be re-rendered on demand —
+ * including after a pi restart, where the in-memory store is gone but the
+ * marker itself is enough to rebuild the images from the file on disk.
+ * base64url keeps arbitrary paths (spaces, colons, slashes) out of the
+ * marker's colon-separated grammar.
+ */
+const PAGES_MARKER_RE = /\[vision-pages:([A-Za-z0-9_-]+):(\d+)-(\d+)@(\d+)\]/g;
+
+/**
+ * Rendered page-image cache keyed by `path:range@dpi`, with in-flight
+ * renders deduplicated so concurrent requests share one pdftoppm run.
+ * Entries are dropped on failure so a transient problem (file busy) does
+ * not stick for the life of the session.
+ */
+const pagesCache = new Map<string, Promise<string[] | undefined>>();
+
+function cachedRenderedPages(path: string, first: number, last: number, dpi: number): Promise<string[] | undefined> {
+	const key = `${path}:${first}-${last}@${dpi}`;
+	let pending = pagesCache.get(key);
+	if (!pending) {
+		pending = renderPagesPngB64(path, first, last, dpi).then(
+			(b64s) => {
+				if (!b64s || b64s.length === 0) pagesCache.delete(key);
+				return b64s;
+			},
+			() => {
+				pagesCache.delete(key);
+				return undefined;
+			},
+		);
+		pagesCache.set(key, pending);
+	}
+	return pending;
+}
+
+/**
+ * Expand `[vision-pages:...]` markers in a text part: render the pages
+ * (cached per path:range@dpi) and push `image_url` parts for injection;
+ * the marker text itself collapses to "" — or to an explanatory note when
+ * images are not accepted / the file can no longer be rendered. The marker
+ * carries the path, so this works even after a pi restart wiped the
+ * in-memory store: the pages are re-rendered from the file on disk.
+ */
+async function expandPagesMarkers(
+	text: string,
+	inject: Array<Record<string, unknown>>,
+	imageCapable: boolean,
+	label: string,
+): Promise<string> {
+	let out = text;
+	for (const m of text.matchAll(PAGES_MARKER_RE)) {
+		const path = Buffer.from(m[1], "base64url").toString("utf8");
+		const first = Number.parseInt(m[2], 10);
+		const last = Number.parseInt(m[3], 10);
+		const dpi = Number.parseInt(m[4], 10);
+		let replacement = "";
+		if (!imageCapable) {
+			replacement =
+				`[Ingested PDF page images are not attached: ${label} cannot receive images. ` +
+				`Use vision_file_enquire for a text description of the document here.]`;
+		} else {
+			const b64s = await cachedRenderedPages(path, first, last, dpi);
+			if (b64s && b64s.length > 0) {
+				for (const [i, b64] of b64s.entries()) {
+					inject.push({ type: "text", text: `[page ${first + i}/${first + b64s.length - 1}]` });
+					inject.push({ type: "image_url", image_url: { url: `data:image/png;base64,${b64}` } });
+				}
+			} else {
+				replacement =
+					`[Ingested PDF page images could not be rendered (${path} may have moved or disappeared); ` +
+					`use vision_file_enquire for a text description of the document here.]`;
+			}
+		}
+		out = out.replace(m[0], () => replacement);
+	}
+	return out;
+}
 
 function newIngestId(): string {
 	return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
@@ -355,6 +443,18 @@ function providerLabel(ctx: unknown): string {
 	const provider = model?.provider;
 	const name = typeof provider === "string" ? provider : (provider?.id ?? provider?.name ?? "the provider");
 	return `${name}/${model?.id ?? "unknown"}`;
+}
+
+/**
+ * Whether the current session model accepts image input. Same signal the
+ * `vision_file_slides` gate uses: `ctx.model.input` includes `"image"`.
+ * Radiance serves an image-capable model, so this is true there; it is the
+ * condition for a marker-ingested still to actually reach the model as an
+ * `image_url` part.
+ */
+function isImageCapableCtx(ctx: unknown): boolean {
+	const input = (ctx as { model?: { input?: unknown } } | undefined)?.model?.input;
+	return Array.isArray(input) && input.includes("image");
 }
 
 // ---------------------------------------------------------------------------
@@ -842,36 +942,28 @@ export default async function (pi: ExtensionAPI) {
 						return { content, details: { path, mime, textOnly: true, id } };
 					}
 				}
-				let rendered: { pages: Buffer[]; total: number };
-				try {
-					rendered = await renderPdfPages(path, MAX_INGEST_PAGES);
-				} catch (err) {
-					return {
-						content: [{ type: "text", text: `vision_file_full_ingest: cannot render ${name}: ${(err as Error).message}` }],
-						details: { path, mime },
-						isError: true,
-					};
-				}
-				const totalBytes = rendered.pages.reduce((n, p) => n + p.length, 0);
-				if (totalBytes > MAX_BODY_MIB * 1024 * 1024) {
-					return {
-						content: [{ type: "text", text: `vision_file_full_ingest: ${name} pages are too large to inline (${(totalBytes / 1048576).toFixed(1)} MiB rendered).` }],
-						details: { path, mime },
-						isError: true,
-					};
-				}
-				const truncated = rendered.pages.length < rendered.total;
+				// Page images ride a self-contained marker: the provider-boundary
+				// rewriter renders them on demand (pdftoppm) and injects them as
+				// `image_url` parts. Nothing binary sits in context, the session
+				// file, or the resend cycle — and a pi restart costs nothing,
+				// because the marker carries the path and the pages are simply
+				// re-rendered on the next request.
+				const total = await countPdfPages(path);
+				const pages = total && total > 0 ? Math.min(MAX_INGEST_PAGES, total) : MAX_INGEST_PAGES;
+				const truncated = total !== undefined && total > pages;
+				const pagesMarker = `[vision-pages:${Buffer.from(resolve(path), "utf8").toString("base64url")}:1-${pages}@100]`;
+				// Pre-warm the render cache so the first request does not pay
+				// the pdftoppm cost. Fire-and-forget: failures are absorbed by
+				// the cache (entry dropped) and the rewriter retries / notes.
+				void cachedRenderedPages(resolve(path), 1, pages, 100);
 				content.push({
 					type: "text",
 					text:
-						`Rendered ${rendered.pages.length} of ${rendered.total} pages to images (100 dpi)${truncated ? ` — pages beyond ${MAX_INGEST_PAGES} were dropped; use vision_file_enquire to reach them` : ""}. ` +
-						"Re-sent with every request from now on; works on any image-capable provider.",
+						`Pages 1–${pages} of ${name}${total ? ` of ${total}` : ""} are attached as 100 dpi images on every image-capable request${truncated ? ` — pages beyond ${MAX_INGEST_PAGES} were dropped; use vision_file_enquire to reach them` : ""}. ` +
+						"They are rendered on demand: no image bytes sit in context tokens or the session file, and after a pi restart they are re-rendered from the file automatically. " +
+						pagesMarker,
 				});
-				for (const [i, page] of rendered.pages.entries()) {
-					content.push({ type: "text", text: `[page ${i + 1}/${rendered.pages.length}]` });
-					content.push({ type: "image", data: page.toString("base64"), mimeType: "image/png" });
-				}
-				return { content, details: { path, mime, pages: rendered.pages.length, total: rendered.total, truncated, native } };
+				return { content, details: { path, mime, pages, total, truncated, native } };
 			}
 
 			// --- text/code: inline as text -----------------------------------
@@ -893,6 +985,13 @@ export default async function (pi: ExtensionAPI) {
 			}
 
 			// --- stills: ride as ImageContent (cross-provider, restart-safe) --
+			// A still is first-class content: the user (or a tool) wants this
+			// exact image in context, so it rides as ordinary ImageContent — the
+			// same shape the built-in `read` tool produces. pi's own image
+			// pipeline (resize, blockImages) applies, and a global image-marker
+			// extension can capture these bytes the same way it captures `read`
+			// output. Derived visuals (slides frames/pages) are *not* handled
+			// here — they are re-derivable and travel as links instead.
 			if (mime === "image/png" || mime === "image/jpeg" || mime === "image/webp" || mime === "image/bmp") {
 				const b64 = buf.toString("base64");
 				if (b64.length > MAX_BODY_MIB * 1024 * 1024) {
@@ -995,25 +1094,34 @@ export default async function (pi: ExtensionAPI) {
 	//
 	// Two mechanisms, both scoped to the openai-completions payload shape:
 	//
-	// 1. Ingested video/GIF sits in the session as an ImageContent block
-	//    with a video MIME, which pi serializes as an `image_url` data URL.
-	//    On Radiance that must become a `video_url` part (the motion path);
-	//    on any other provider it would be rejected or misread, so it
-	//    becomes a text placeholder instead.
-	// 2. Ingested motion media and native PDFs leave only an
-	//    `[vision-ingest:<id>]` marker in context; the bytes live in the
-	//    extension's memory. On Radiance the marker is swapped for a
-	//    `video_url` part (motion) or a `file` part (documents); elsewhere
-	//    it becomes an explanatory placeholder. Because the injection is
+	// 1. Ingested still images, motion video, and native PDFs leave only a
+	//    marker in context; the bytes live in the extension's memory. The
+	//    marker is swapped for the right part on the way out: `image_url` for
+	//    a still (on ANY image-capable provider, not just Radiance —
+	//    `image_url` is the universal part), `video_url` for motion (Radiance
+	//    only), `file` for a native PDF (Radiance only). Elsewhere the marker
+	//    becomes an explanatory placeholder. Because the injection is
 	//    deterministic from history, the prefix cache stays stable across
 	//    requests.
-	pi.on("before_provider_request", (event, ctx) => {
+	// 2. Ingested PDF page images ride a *self-contained* marker
+	//    (`[vision-pages:<base64url(path)>:range@dpi]`): the rewriter renders
+	//    the pages with pdftoppm on demand (cached per path:range@dpi) and
+	//    injects them as `image_url` parts. Nothing binary sits in context or
+	//    the session file, and a pi restart costs nothing — the marker
+	//    carries the path, so pages are re-rendered from the file on disk.
+	// 3. Legacy safety net: a video MIME that somehow rides as an `image_url`
+	//    data URL (older sessions, or an ImageContent block with a video
+	//    MIME) is still mapped to `video_url` on Radiance / placeholder
+	//    elsewhere. Ingested stills are never touched here: they travel as
+	//    markers, and their `image_url` MIME is a still, not motion.
+	pi.on("before_provider_request", async (event, ctx) => {
 		const payload = event.payload as
 			| { messages?: Array<{ role?: string; content?: unknown }> }
 			| undefined;
 		const messages = payload?.messages;
 		if (!Array.isArray(messages)) return;
 		const radiance = isRadianceCtx(ctx);
+		const imageCapable = isImageCapableCtx(ctx);
 		const label = providerLabel(ctx);
 		let changed = false;
 		const out: Array<{ role?: string; content?: unknown }> = [];
@@ -1043,12 +1151,18 @@ export default async function (pi: ExtensionAPI) {
 				return rec?.kind === "video"
 					? `[An ingested video/GIF was omitted from this request: ${label} cannot receive video. ` +
 						`The clip stays in the session for Radiance-served models; use vision_file_enquire for a text description of it here.]`
-					: `[An ingested PDF was omitted from this request: ${label} cannot receive native files. ` +
-						`Use vision_file_enquire for a text description of it here.]`;
+					: rec?.kind === "pdf"
+						? `[An ingested PDF was omitted from this request: ${label} cannot receive native files. ` +
+							`Use vision_file_enquire for a text description of it here.]`
+						: "[vision-ingest: data unavailable — pi restarted since ingest; re-ingest with vision_file_full_ingest if it is still needed]";
 			};
 			if (typeof content === "string") {
+				let replaced = content;
 				INGEST_MARKER_RE.lastIndex = 0;
-				const replaced = content.replace(INGEST_MARKER_RE, (_m, id: string) => markerNote(id));
+				replaced = replaced.replace(INGEST_MARKER_RE, (_m, id: string) => markerNote(id));
+				if (replaced.includes("[vision-pages:")) {
+					replaced = await expandPagesMarkers(replaced, inject, imageCapable, label);
+				}
 				if (replaced !== content) {
 					changed = true;
 					msg.content = replaced;
@@ -1056,9 +1170,15 @@ export default async function (pi: ExtensionAPI) {
 			} else if (Array.isArray(content)) {
 				for (let i = 0; i < content.length; i++) {
 					const part = content[i] as { type?: string; text?: string; image_url?: { url?: string } } | null;
-					if (part?.type === "text" && typeof part.text === "string" && part.text.includes("[vision-ingest:")) {
-						INGEST_MARKER_RE.lastIndex = 0;
-						const replaced = part.text.replace(INGEST_MARKER_RE, (_m, id: string) => markerNote(id));
+					if (part?.type === "text" && typeof part.text === "string" && (part.text.includes("[vision-ingest:") || part.text.includes("[vision-pages:"))) {
+						let replaced = part.text;
+						if (replaced.includes("[vision-ingest:")) {
+							INGEST_MARKER_RE.lastIndex = 0;
+							replaced = replaced.replace(INGEST_MARKER_RE, (_m, id: string) => markerNote(id));
+						}
+						if (replaced.includes("[vision-pages:")) {
+							replaced = await expandPagesMarkers(replaced, inject, imageCapable, label);
+						}
 						if (replaced !== part.text) {
 							changed = true;
 							part.text = replaced;
@@ -1068,6 +1188,10 @@ export default async function (pi: ExtensionAPI) {
 					const url = part?.type === "image_url" ? part.image_url?.url : undefined;
 					if (typeof url !== "string") continue;
 					const declared = /^data:([^;,]+)/.exec(url)?.[1];
+					// Legacy safety net only: motion MIMEs that ride as an
+					// `image_url` data URL. Ingested stills travel as markers
+					// (handled above), so they never reach this branch; and a
+					// still MIME is not motion, so it is left untouched.
 					if (!declared || !MOTION_MIME_RE.test(declared)) continue;
 					changed = true;
 					if (radiance) {
@@ -1126,41 +1250,45 @@ async function gifToMp4(path: string): Promise<Buffer | undefined> {
 	}
 }
 
-/** Render PDF pages to PNGs (pages 1..min(total, maxPages)) for ingest. */
-async function renderPdfPages(
-	path: string,
-	maxPages: number,
-): Promise<{ pages: Buffer[]; total: number }> {
+/**
+ * Render pages `first..last` of a PDF to base64 PNGs (poppler pdftoppm).
+ * Called on demand by the provider-boundary rewriter — cached per
+ * `path:range@dpi`, so a warm session pays this at most once per range.
+ */
+async function renderPagesPngB64(path: string, first: number, last: number, dpi: number): Promise<string[]> {
 	const pdftoppm = await bin("pdftoppm");
 	const dir = mkdtempSync(join(tmpdir(), "vision-pages-"));
 	try {
-		// pdfinfo lives next to pdftoppm in poppler-utils.
-		const pdfinfo = pdftoppm.replace(/pdftoppm$/, "pdfinfo");
-		let total = maxPages;
-		try {
-			const { stdout } = await execFileAsync(pdfinfo, [path], { timeout: EXTRACT_TIMEOUT_MS });
-			const match = stdout.match(/^Pages:\s+(\d+)/m);
-			if (match) total = Number.parseInt(match[1], 10);
-		} catch {
-			// unknown page count: render up to maxPages and see what comes out
-		}
-		const n = Math.max(1, Math.min(maxPages, total));
 		await execFileAsync(
 			pdftoppm,
-			["-png", "-r", "100", "-f", "1", "-l", String(n), path, join(dir, "page")],
+			["-png", "-r", String(dpi), "-f", String(first), "-l", String(last), path, join(dir, "page")],
 			{ timeout: EXTRACT_TIMEOUT_MS },
 		);
-		const pages = readdirSync(dir)
+		return readdirSync(dir)
 			.filter((f) => /^page.*\.png$/i.test(f))
 			.sort((a, b) => {
 				const na = Number.parseInt(a.match(/(\d+)/)?.[1] ?? "0", 10);
 				const nb = Number.parseInt(b.match(/(\d+)/)?.[1] ?? "0", 10);
 				return na - nb;
 			})
-			.map((f) => readFileSync(join(dir, f)));
-		return { pages, total };
+			.map((f) => readFileSync(join(dir, f)).toString("base64"));
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+/** Total page count via pdfinfo (ships with poppler-utils), or undefined. */
+async function countPdfPages(path: string): Promise<number | undefined> {
+	try {
+		// pdfinfo lives next to pdftoppm in poppler-utils.
+		const pdftoppm = await bin("pdftoppm");
+		const pdfinfo = pdftoppm.replace(/pdftoppm$/, "pdfinfo");
+		const { stdout } = await execFileAsync(pdfinfo, [path], { timeout: EXTRACT_TIMEOUT_MS });
+		const match = stdout.match(/^Pages:\s+(\d+)/m);
+		const n = match ? Number.parseInt(match[1], 10) : undefined;
+		return Number.isFinite(n) ? n : undefined;
+	} catch {
+		return undefined;
 	}
 }
 

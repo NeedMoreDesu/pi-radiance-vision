@@ -46,28 +46,36 @@ For a file the user will ask *multiple* questions about, enquire re-reads
 it per question; ingest pays the cost once:
 
 - **stills** ride as ordinary `ImageContent` (cross-provider, restart-safe);
+  they are first-class content, the same shape the built-in `read` tool
+  produces, so they work on any provider and survive restarts via the
+  session file;
 - **text/code** files inline as text (≤ 1 MiB);
 - **motion media and native PDFs** use the *marker path*: bytes live in the
   extension's memory, only a short `[vision-ingest:<id>]` marker rides in
   context, and a scoped `before_provider_request` rewriter injects the real
   `video_url` / `file` part at Radiance request time. GIFs are transcoded
-  to MP4 on the way (a 3.4 MiB GIF became 0.2 MiB). PDFs additionally carry
-  rendered page images (100 dpi, first 12 pages) so visual questions stay
-  answerable; `textOnly: true` skips the images for a much cheaper resident
-  footprint.
+  to MP4 on the way (a 3.4 MiB GIF became 0.2 MiB). PDFs additionally
+  attach rendered page images (100 dpi, first 12 pages) via a
+  *self-contained* marker that carries the file path: the rewriter renders
+  them on demand (cached per path/range/dpi), so no image bytes sit in
+  context or the session file — and after a pi restart the pages are simply
+  re-rendered from the file on disk, nothing to re-ingest;
+  `textOnly: true` skips the images for a much cheaper resident footprint.
 
 ## Degradation
 
 | situation | behavior |
 | --- | --- |
 | engine unreachable | handled error text ("Is the engine running? …") |
-| non-Radiance provider, ingest markers | explanatory text note instead of media part |
+| non-Radiance provider, ingest markers (video/PDF) | explanatory text note instead of media part |
 | session model without image input, slides | clear message; enquire still works |
-| pi restart after ingest | in-memory bytes are gone; markers explain themselves, re-ingest if needed |
+| pi restart after video/PDF ingest | in-memory bytes are gone; markers explain themselves, re-ingest if needed |
+| pi restart after PDF ingest (page images) | nothing lost — the marker carries the path; pages re-render from the file on the next request |
 
 Portability note: `video_url` and `file` parts are Radiance extensions;
 anywhere else they are replaced by explanatory text (see Degradation).
-Only stills (`image_url`) and text travel to any endpoint.
+Stills and rendered PDF page images ride as `image_url`, which travels to any
+image-capable endpoint.
 
 ## Measured costs (live, `usage.prompt_tokens`)
 
