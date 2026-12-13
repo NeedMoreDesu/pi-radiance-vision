@@ -316,14 +316,22 @@ const MOTION_MIME_RE = /^(video\/|image\/gif$)/;
  * The base64 never enters the conversation as tokens and never touches the
  * session file — only a small marker does — and the provider-boundary
  * rewriter swaps the marker for a real `video_url` / `file` part when the
- * request goes out. Lost on pi restart: the marker then degrades to an
- * explanatory note instead of failing the request. (Stills ride as ordinary
+ * request goes out. The marker carries the file path, so after a pi restart
+ * (when this store is empty) the bytes are re-read from disk and re-cached;
+ * only a file that has truly moved or disappeared degrades to a note.
+ * (Stills ride as ordinary
  * ImageContent instead — first-class content, same shape as `read` output;
  * derived frames/pages travel as self-contained links instead.)
  */
-const ingestStore = new Map<string, { filename: string; mime: string; b64: string; kind: "pdf" | "video" }>();
+type IngestRecord = { filename: string; mime: string; b64: string; kind: "pdf" | "video" };
 
-const INGEST_MARKER_RE = /\[vision-ingest:([a-z0-9]+)\]/g;
+const ingestStore = new Map<string, IngestRecord>();
+
+// `[vision-ingest:<id>]` (legacy: memory-only, lost on restart) or
+// `[vision-ingest:<id>:<base64url(path)>]` (current: the path lets the
+// bytes be re-read from disk after a restart). base64url keeps arbitrary
+// paths out of the marker's colon-separated grammar.
+const INGEST_MARKER_RE = /\[vision-ingest:([a-z0-9]+)(?::([A-Za-z0-9_-]+))?\]/g;
 
 /**
  * Self-contained marker for ingested PDF page images:
@@ -621,6 +629,104 @@ async function expandSlidesMarkers(
 
 function newIngestId(): string {
 	return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+}
+
+/**
+ * Re-read an ingested file from disk after a pi restart. The in-memory
+ * `ingestStore` is gone, but the `[vision-ingest:]` marker carries the file
+ * path, so the bytes (and, for a GIF, the MP4 transcode) are rebuilt exactly
+ * as at ingest time and re-cached under the same id. Returns undefined when
+ * the file is gone, unreadable, or over the size limit.
+ */
+async function reloadIngest(id: string, pathB64: string): Promise<IngestRecord | undefined> {
+	let path: string;
+	try {
+		path = Buffer.from(pathB64, "base64url").toString("utf8");
+	} catch {
+		return undefined;
+	}
+	let buf: Buffer;
+	try {
+		const st = statSync(path);
+		if (!st.isFile() || st.size > MAX_BODY_MIB * 1024 * 1024) return undefined;
+		buf = readFileSync(path);
+	} catch {
+		return undefined;
+	}
+	const mime = sniffMime(path, buf);
+	const filename = basename(path);
+	let rec: IngestRecord | undefined;
+	if (mime === "application/pdf") {
+		rec = { filename, mime: "application/pdf", b64: buf.toString("base64"), kind: "pdf" };
+	} else if (MOTION_MIME_RE.test(mime)) {
+		let payload = buf;
+		let payloadMime = mime;
+		if (mime === "image/gif") {
+			const mp4 = await gifToMp4(path);
+			if (mp4) {
+				payload = mp4;
+				payloadMime = "video/mp4";
+			}
+		}
+		const b64 = payload.toString("base64");
+		if (b64.length <= MAX_BODY_MIB * 1024 * 1024) {
+			rec = { filename, mime: payloadMime, b64, kind: "video" };
+		}
+	}
+	if (rec) ingestStore.set(id, rec);
+	return rec;
+}
+
+/**
+ * Expand `[vision-ingest:<id>[:<base64url(path)>]]` markers: attach the
+ * ingested bytes as a native `file` part (PDF) or a `video_url` part (video)
+ * on Radiance, collapsing the marker to "" — or to an explanatory note when
+ * the provider cannot receive it or the bytes are gone. The path rides inside
+ * the marker, so after a pi restart (in-memory store empty) the bytes are
+ * re-read from disk and re-cached; only a file that has truly moved or
+ * disappeared degrades to a note.
+ */
+async function expandIngestMarkers(
+	text: string,
+	inject: Array<Record<string, unknown>>,
+	radiance: boolean,
+	label: string,
+): Promise<string> {
+	let out = text;
+	for (const m of text.matchAll(INGEST_MARKER_RE)) {
+		const id = m[1];
+		const pathB64 = m[2];
+		let rec = ingestStore.get(id);
+		if (!rec && pathB64) rec = await reloadIngest(id, pathB64);
+		let replacement = "";
+		if (radiance && rec) {
+			const dataUrl = `data:${rec.mime};base64,${rec.b64}`;
+			if (rec.kind === "video") {
+				inject.push(
+					{ type: "text", text: `Ingested clip (${rec.filename}) attached as video:` },
+					{ type: "video_url", video_url: { url: dataUrl } },
+				);
+			} else {
+				inject.push(
+					{ type: "text", text: `Ingested document (${rec.filename}) attached as the native file itself:` },
+					filePart(rec.filename, dataUrl),
+				);
+			}
+		} else if (rec) {
+			replacement =
+				rec.kind === "video"
+					? `[An ingested video/GIF was omitted from this request: ${label} cannot receive video. ` +
+						`The clip stays in the session for Radiance-served models; use vision_file_enquire for a text description of it here.]`
+					: `[An ingested PDF was omitted from this request: ${label} cannot receive native files. ` +
+						`Use vision_file_enquire for a text description of it here.]`;
+		} else {
+			replacement = pathB64
+				? "[vision-ingest: the ingested file could not be re-read (it may have moved or disappeared); re-ingest with vision_file_full_ingest if it is still needed]"
+				: "[vision-ingest: data unavailable — pi restarted since ingest; re-ingest with vision_file_full_ingest if it is still needed]";
+		}
+		out = out.replace(m[0], () => replacement);
+	}
+	return out;
 }
 
 function modelEndpointUrl(ctx: unknown): string | undefined {
@@ -1043,21 +1149,22 @@ export default async function (pi: ExtensionAPI) {
 			+ "as text.",
 			"PDFs ingest BOTH channels by default on Radiance: native text (all "
 			+ "pages) plus rendered page images (first 12), so text and visual "
-			+ "questions are both answerable without a second call. Pass "
-			+ "textOnly for the cheap text-only footprint (no layout/figures "
-			+ "then). Off Radiance, page images only.",
+			+ "questions are both answerable without a second call. Keep this "
+			+ "default: pass textOnly only when the document is known to be "
+			+ "fully text (no figures, layout, or visuals worth seeing). Off "
+			+ "Radiance, page images only.",
 		].join("\n"),
 		promptSnippet: "load a video/GIF/image/PDF/text file into the session context once, for repeated questions about it",
 		promptGuidelines: [
-			"Use vision_file_full_ingest only when the user will ask multiple questions about the same video/GIF/image: it loads the file into context permanently (re-sent every turn), while vision_file_enquire re-reads the file per question at no lasting context cost.",
-			"PDF ingest includes both text and page images by default, so visual questions (layout, figures) are covered; pass textOnly only when the resident cost matters and the questions are purely textual.",
+			"Use vision_file_full_ingest when the user will ask multiple questions about the same file: it loads the file into context once and stays resident for later turns — prefer keeping it ingested over re-reading when follow-ups are likely. vision_file_enquire re-reads per question at no lasting context cost; use it for one-off questions.",
+			"PDF ingest defaults to textOnly:false — both the native text AND rendered page images — so visual questions (layout, figures, charts) are covered. Keep this default; pass textOnly:true only when you know the document is fully text (no figures, layout, or visuals worth seeing).",
 		],
 		parameters: Type.Object({
 			path: Type.String({ description: "Path to the file to ingest (video, GIF, image, PDF, or text)." }),
 			textOnly: Type.Optional(
 				Type.Boolean({
 					description:
-						"PDF only. Default (false) ingests both channels: native text (Radiance) plus rendered page images, so visual questions are always answerable. true skips the page images for a much cheaper resident footprint — but then no layout/figures/visual information is available.",
+						"PDF only. Default (false) ingests both channels — native text (Radiance) plus rendered page images — so visual questions are always answerable; keep this default. Pass true only when you know the document is fully text (no figures, layout, or visuals worth seeing): it skips the page images for a much cheaper resident footprint, at the cost of all layout/figures/visual information."
 				}),
 			),
 		}),
@@ -1116,8 +1223,8 @@ export default async function (pi: ExtensionAPI) {
 							(textOnly
 								? "Text only: no layout, figures, or other visual information is available — re-ingest without textOnly for the visual channel. "
 								: "Page images are included below, so layout and figures are covered. ") +
-							"The native bytes live in the extension's memory, not in context tokens; a pi restart drops them (re-ingest if needed). " +
-							`[vision-ingest:${id}]`,
+							"The native bytes are attached from the file itself and re-read from disk after a pi restart — they never sit in context tokens. " +
+							`[vision-ingest:${id}:${Buffer.from(resolve(path), "utf8").toString("base64url")}]`,
 					});
 					if (textOnly) {
 						return { content, details: { path, mime, textOnly: true, id } };
@@ -1261,8 +1368,8 @@ export default async function (pi: ExtensionAPI) {
 				`Ingested ${name}${transcoded ? ` (GIF transcoded to MP4, ${sizeMiB} MiB — was ${(buf.length / (1024 * 1024)).toFixed(1)} MiB)` : ` (${payloadMime}, ${sizeMiB} MiB)`} into the session context. ` +
 				"The clip is attached on Radiance requests (as video, motion preserved) and replaced by a placeholder on other providers. " +
 				`This session's model is ${providerLabel(ctx)}${radiance ? " (Radiance — motion preserved)." : " — NOT Radiance: video/GIF motion will NOT reach it; use vision_file_enquire for understanding here."} ` +
-				"The bytes live in the extension's memory, not in context tokens or the session file; a pi restart drops them (re-ingest if needed). " +
-				`[vision-ingest:${id}]`;
+				"The bytes are attached from the file itself and re-read from disk after a pi restart — they never sit in context tokens or the session file. " +
+				`[vision-ingest:${id}:${Buffer.from(resolve(path), "utf8").toString("base64url")}]`;
 
 			return {
 				content: [{ type: "text", text: header }],
@@ -1312,37 +1419,11 @@ export default async function (pi: ExtensionAPI) {
 			const content = msg?.content;
 			/** Parts to inject as a synthesized user message after this one. */
 			const inject: Array<Record<string, unknown>> = [];
-			const markerNote = (id: string): string => {
-				const rec = ingestStore.get(id);
-				if (radiance && rec) {
-					if (rec.kind === "pdf") {
-						inject.push(
-							{ type: "text", text: `Ingested document (${rec.filename}) attached as the native file itself:` },
-							filePart(rec.filename, `data:${rec.mime};base64,${rec.b64}`),
-						);
-					} else {
-						inject.push(
-							{ type: "text", text: `Ingested clip (${rec.filename}) attached as video:` },
-							{ type: "video_url", video_url: { url: `data:${rec.mime};base64,${rec.b64}` } },
-						);
-					}
-					return "";
-				}
-				if (radiance) {
-					return "[vision-ingest: data unavailable — pi restarted since ingest; re-ingest with vision_file_full_ingest if it is still needed]";
-				}
-				return rec?.kind === "video"
-					? `[An ingested video/GIF was omitted from this request: ${label} cannot receive video. ` +
-						`The clip stays in the session for Radiance-served models; use vision_file_enquire for a text description of it here.]`
-					: rec?.kind === "pdf"
-						? `[An ingested PDF was omitted from this request: ${label} cannot receive native files. ` +
-							`Use vision_file_enquire for a text description of it here.]`
-						: "[vision-ingest: data unavailable — pi restarted since ingest; re-ingest with vision_file_full_ingest if it is still needed]";
-			};
 			if (typeof content === "string") {
 				let replaced = content;
-				INGEST_MARKER_RE.lastIndex = 0;
-				replaced = replaced.replace(INGEST_MARKER_RE, (_m, id: string) => markerNote(id));
+				if (replaced.includes("[vision-ingest:")) {
+					replaced = await expandIngestMarkers(replaced, inject, radiance, label);
+				}
 				if (replaced.includes("[vision-pages:")) {
 					replaced = await expandPagesMarkers(replaced, inject, imageCapable, label);
 				}
@@ -1359,8 +1440,7 @@ export default async function (pi: ExtensionAPI) {
 					if (part?.type === "text" && typeof part.text === "string" && (part.text.includes("[vision-ingest:") || part.text.includes("[vision-pages:") || part.text.includes("[vision-slides:"))) {
 						let replaced = part.text;
 						if (replaced.includes("[vision-ingest:")) {
-							INGEST_MARKER_RE.lastIndex = 0;
-							replaced = replaced.replace(INGEST_MARKER_RE, (_m, id: string) => markerNote(id));
+							replaced = await expandIngestMarkers(replaced, inject, radiance, label);
 						}
 						if (replaced.includes("[vision-pages:")) {
 							replaced = await expandPagesMarkers(replaced, inject, imageCapable, label);

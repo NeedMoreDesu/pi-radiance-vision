@@ -59,10 +59,12 @@ it per question; ingest pays the cost once:
   produces, so they work on any provider and survive restarts via the
   session file;
 - **text/code** files inline as text (≤ 1 MiB);
-- **motion media and native PDFs** use the *marker path*: bytes live in the
-  extension's memory, only a short `[vision-ingest:<id>]` marker rides in
-  context, and a scoped `before_provider_request` rewriter injects the real
-  `video_url` / `file` part at Radiance request time. GIFs are transcoded
+- **motion media and native PDFs** use the *marker path*: only a
+  `[vision-ingest:<id>:<base64url(path)>]` marker — carrying the file path — rides
+  in context, and a scoped `before_provider_request` rewriter injects the real
+  `video_url` / `file` part at Radiance request time; the bytes never sit in
+  context or the session file and are re-read from disk after a restart. GIFs
+  are transcoded
   to MP4 on the way (a 3.4 MiB GIF became 0.2 MiB). PDFs additionally
   attach rendered page images (100 dpi, first 12 pages) via a
   *self-contained* marker that carries the file path: the rewriter renders
@@ -78,7 +80,7 @@ it per question; ingest pays the cost once:
 | engine unreachable | handled error text ("Is the engine running? …") |
 | non-Radiance provider, ingest markers (video/PDF) | explanatory text note instead of media part |
 | session model without image input, slides | clear message; enquire still works |
-| pi restart after video/PDF ingest | in-memory bytes are gone; markers explain themselves, re-ingest if needed |
+| pi restart after video/PDF ingest | nothing lost — the marker carries the path; the bytes are re-read from disk on the next request |
 | pi restart after PDF ingest (page images) | nothing lost — the marker carries the path; pages re-render from the file on the next request |
 | pi restart after slides | nothing lost — the marker carries the path; frames/pages re-render from the file on the next request |
 
@@ -99,8 +101,9 @@ ride as `image_url`, which travels to any image-capable endpoint.
 | GIF as single `image_url` frame | ~155 |
 
 Rule of thumb: enquire for one question, slides for "show me that",
-ingest only for multi-question sessions — and prefer `textOnly` unless
-layout/figures matter.
+ingest for multi-question sessions. PDF ingest keeps both the text and the
+page images by default — pass `textOnly` only when the document is known to
+be fully text (no figures, layout, or visuals worth seeing).
 
 ## Requirements
 
@@ -138,7 +141,9 @@ input's store path.
 - Media understanding requires an engine that speaks the Radiance part
   vocabulary (see Requirements); the extension is a client for it, not a
   general-purpose vision layer.
-- Ingested media bytes are memory-resident: a pi restart drops them.
+- Ingested media bytes live in the extension's memory during the session and
+  are re-read from disk after a pi restart (the marker carries the path); only
+  a file that has truly moved or disappeared degrades to an explanatory note.
 - No audio (see above). Office docs (docx/pptx/xlsx) have no engine path
   either — the server refuses them; a `libreoffice --convert-to pdf`
   sidecar would be the phase-2 option, undecided.
