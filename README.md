@@ -14,7 +14,7 @@ There is no audio path — the served model has no audio tower.
 | Tool | Params | What it returns |
 | --- | --- | --- |
 | `vision_file_enquire` | `path`, `prompt`, `detail`, `reasoning` | One round trip: file → engine → **text answer**. The workhorse. |
-| `vision_file_slides` | `path`, `at`, `count`, `maxPx` | Up to 6 **image blocks** (key frames / key pages), extracted locally. |
+| `vision_file_slides` | `path`, `at`, `count`, `maxPx` | Up to 6 **images** (key frames / key pages) as *derivative links* — rendered on demand, never stored, restart-safe. |
 | `vision_file_full_ingest` | `path`, `textOnly` | The file itself becomes **context-resident**, for repeated questions. |
 
 ### `vision_file_enquire`
@@ -34,11 +34,17 @@ moments/pages; the extension parses it and points at `vision_file_slides`.
 
 ### `vision_file_slides`
 
-Extracts frames (ffmpeg) or PDF pages (pdftoppm, 96 dpi ≈ print size) and
-returns them as `ImageContent` blocks — source resolution by default,
-optional `maxPx` caps the longest side (never upscales). Gated on the
-session model accepting image input; degrades with a clear message
-otherwise.
+Frames (ffmpeg) or PDF pages (pdftoppm, 96 dpi ≈ print size) are
+*derivative* visuals — not first-class content — so they do not become
+stored `ImageContent`. Instead each call returns a self-contained
+`[vision-slides:<base64url(path)>:<f|p>:<sel>[~<cap>]]` marker carrying
+the file path and selection, and the `before_provider_request` rewriter
+renders it on demand (cached per recipe) and injects it as `image_url`
+parts on every request. Source resolution by default, optional `maxPx`
+caps the longest side (never upscales). Nothing binary sits in context or
+the session file, and slides survive a pi restart by re-rendering from
+the file on disk. Gated on the session model accepting image input;
+degrades with a clear message otherwise.
 
 ### `vision_file_full_ingest`
 
@@ -71,11 +77,12 @@ it per question; ingest pays the cost once:
 | session model without image input, slides | clear message; enquire still works |
 | pi restart after video/PDF ingest | in-memory bytes are gone; markers explain themselves, re-ingest if needed |
 | pi restart after PDF ingest (page images) | nothing lost — the marker carries the path; pages re-render from the file on the next request |
+| pi restart after slides | nothing lost — the marker carries the path; frames/pages re-render from the file on the next request |
 
 Portability note: `video_url` and `file` parts are Radiance extensions;
 anywhere else they are replaced by explanatory text (see Degradation).
-Stills and rendered PDF page images ride as `image_url`, which travels to any
-image-capable endpoint.
+Stills and rendered frames/pages (ingested PDF pages, slide derivatives)
+ride as `image_url`, which travels to any image-capable endpoint.
 
 ## Measured costs (live, `usage.prompt_tokens`)
 

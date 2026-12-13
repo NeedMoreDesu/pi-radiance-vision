@@ -31,11 +31,14 @@
  *     `vision_file_slides`, so "must-see" detection stays model-decided.
  *
  *   vision_file_slides
- *     The load-bearing visuals themselves — key frames / key pages —
- *     extracted locally (ffmpeg / pdftoppm) and returned as image blocks.
- *     Source resolution by default (PDF pages at 96 dpi), optional `maxPx`
- *     longest-side cap. Requires the session model to accept image input;
- *     degrades with a clear message otherwise.
+ *     The load-bearing visuals themselves — key frames / key pages. Slides
+ *     are *derivative* (a frame/page rendered from the source file), so they
+ *     ride a self-contained `[vision-slides:...]` marker carrying the path +
+ *     selection; the rewriter renders them on demand (ffmpeg / pdftoppm,
+ *     cached) and injects them as `image_url` parts — nothing binary in
+ *     context, and restart-safe. Source resolution by default (PDF pages at
+ *     96 dpi), optional `maxPx` longest-side cap. Requires the session model
+ *     to accept image input; degrades with a clear message otherwise.
  *
  *   vision_file_full_ingest  (context-resident)
  *     Puts the file itself into the session context once, for files the
@@ -333,30 +336,47 @@ const INGEST_MARKER_RE = /\[vision-ingest:([a-z0-9]+)\]/g;
 const PAGES_MARKER_RE = /\[vision-pages:([A-Za-z0-9_-]+):(\d+)-(\d+)@(\d+)\]/g;
 
 /**
- * Rendered page-image cache keyed by `path:range@dpi`, with in-flight
- * renders deduplicated so concurrent requests share one pdftoppm run.
- * Entries are dropped on failure so a transient problem (file busy) does
- * not stick for the life of the session.
+ * Self-contained marker for slide derivatives (frames/pages):
+ * `[vision-slides:<base64url(path)>:<f|p>:<sel>[~<cap>]]`. Slides are
+ * *derived* visuals — a frame or page rendered from the source file — so,
+ * like the pages marker, the path rides inside and the render is recreated
+ * on demand instead of stored. `f` selects video/GIF frames at the
+ * comma-separated timestamps in `<sel>`; `p` selects PDF pages at the
+ * comma-separated page numbers. The optional `~<cap>` is a longest-side
+ * pixel cap applied at render time. base64url keeps arbitrary paths (spaces,
+ * colons, slashes) out of the marker's colon-separated grammar.
  */
-const pagesCache = new Map<string, Promise<string[] | undefined>>();
+const SLIDES_MARKER_RE = /\[vision-slides:([A-Za-z0-9_-]+):([fp]):([0-9.,~]+)\]/g;
 
-function cachedRenderedPages(path: string, first: number, last: number, dpi: number): Promise<string[] | undefined> {
-	const key = `${path}:${first}-${last}@${dpi}`;
-	let pending = pagesCache.get(key);
+/**
+ * Cache for derived render jobs (PDF page images, slide frames/pages),
+ * keyed by the full recipe, with in-flight renders deduplicated so
+ * concurrent requests share one subprocess run. Entries are dropped on
+ * failure so a transient problem (file busy, binary missing) does not stick
+ * for the life of the session.
+ */
+const deriveCache = new Map<string, Promise<string[] | undefined>>();
+
+function cachedDerive(key: string, render: () => Promise<string[]>): Promise<string[] | undefined> {
+	let pending = deriveCache.get(key);
 	if (!pending) {
-		pending = renderPagesPngB64(path, first, last, dpi).then(
+		pending = render().then(
 			(b64s) => {
-				if (!b64s || b64s.length === 0) pagesCache.delete(key);
+				if (!b64s || b64s.length === 0) deriveCache.delete(key);
 				return b64s;
 			},
 			() => {
-				pagesCache.delete(key);
+				deriveCache.delete(key);
 				return undefined;
 			},
 		);
-		pagesCache.set(key, pending);
+		deriveCache.set(key, pending);
 	}
 	return pending;
+}
+
+function cachedRenderedPages(path: string, first: number, last: number, dpi: number): Promise<string[] | undefined> {
+	return cachedDerive(`${path}:${first}-${last}@${dpi}`, () => renderPagesPngB64(path, first, last, dpi));
 }
 
 /**
@@ -395,6 +415,53 @@ async function expandPagesMarkers(
 				replacement =
 					`[Ingested PDF page images could not be rendered (${path} may have moved or disappeared); ` +
 					`use vision_file_enquire for a text description of the document here.]`;
+			}
+		}
+		out = out.replace(m[0], () => replacement);
+	}
+	return out;
+}
+
+/**
+ * Expand `[vision-slides:...]` markers in a text part: render the selected
+ * frames/pages (cached per recipe) and push `image_url` parts for injection;
+ * the marker text itself collapses to "" — or to an explanatory note when
+ * images are not accepted / the file can no longer be rendered. As with the
+ * pages marker the path rides inside, so this is restart-safe: the frames
+ * or pages are re-rendered from the file on disk.
+ */
+async function expandSlidesMarkers(
+	text: string,
+	inject: Array<Record<string, unknown>>,
+	imageCapable: boolean,
+	label: string,
+): Promise<string> {
+	let out = text;
+	for (const m of text.matchAll(SLIDES_MARKER_RE)) {
+		const path = Buffer.from(m[1], "base64url").toString("utf8");
+		const isFrames = m[2] === "f";
+		const [selStr, capStr] = m[3].split("~");
+		const cap = capStr && Number.parseInt(capStr, 10) > 0 ? Number.parseInt(capStr, 10) : undefined;
+		const nums = selStr.split(",").map((s) => Number.parseFloat(s)).filter((n) => Number.isFinite(n));
+		const kind = isFrames ? "frame" : "page";
+		let replacement = "";
+		if (!imageCapable) {
+			replacement =
+				`[Ingested ${isFrames ? "video frames" : "PDF pages"} are not attached: ${label} cannot receive images. ` +
+				`Use vision_file_enquire for a text description here.]`;
+		} else {
+			const b64s = isFrames
+				? await cachedDerive(`${path}:f:${selStr}:${cap ?? ""}`, () => renderSlideFramesB64(path, nums, cap))
+				: await cachedDerive(`${path}:p:${selStr}:${cap ?? ""}`, () => renderSlidePdfPagesB64(path, nums.map(Math.round), cap));
+			if (b64s && b64s.length > 0) {
+				for (const [i, b64] of b64s.entries()) {
+					inject.push({ type: "text", text: `[${kind} ${i + 1}/${b64s.length}]` });
+					inject.push({ type: "image_url", image_url: { url: `data:image/png;base64,${b64}` } });
+				}
+			} else {
+				replacement =
+					`[Ingested ${isFrames ? "video frames" : "PDF pages"} could not be rendered (${path} may have moved or disappeared); ` +
+					`use vision_file_enquire for a text description here.]`;
 			}
 		}
 		out = out.replace(m[0], () => replacement);
@@ -629,14 +696,16 @@ export default async function (pi: ExtensionAPI) {
 		description: [
 			"Return the actual frames or pages of a video/GIF/PDF as images, so the",
 			"session can see them directly. Use after vision_file_enquire: its KEY",
-			"line names the load-bearing moments/pages. Extract locally with ffmpeg",
-			"(video/GIF, at source resolution) or pdftoppm (PDF, 96 dpi ≈ print",
-			"size); at most 6 images. Pass maxPx to cap the longest side when the",
-			"resident token cost matters (vision tokens scale with pixels).",
+			"line names the load-bearing moments/pages. Frames are extracted locally",
+			"with ffmpeg (video/GIF, at source resolution) or pdftoppm (PDF, 96 dpi",
+			"≈ print size); at most 6 images. Pass maxPx to cap the longest side when",
+			"the resident token cost matters (vision tokens scale with pixels). The",
+			"images are derived from the file and re-attached on every request, so",
+			"nothing binary is stored in the session and they survive a pi restart.",
 			"Requires the session model to accept image input; vision_file_enquire's",
 			"text answer works without it.",
 		].join("\n"),
-		promptSnippet: "extract key frames/pages from a video or PDF as images",
+		promptSnippet: "attach key frames/pages from a video or PDF as images",
 		parameters: Type.Object({
 			path: Type.String({ description: "Path to the video/GIF/PDF/image file." }),
 			at: Type.Optional(
@@ -689,155 +758,105 @@ export default async function (pi: ExtensionAPI) {
 			const mime = sniffMime(path, buf.subarray(0, 16));
 			const route = routeFor(mime);
 			const filename = basename(path);
-			const tmp = mkdtempSync(join(tmpdir(), "vision-slides-"));
 
-			try {
-				// Still image: passthrough (rarely useful; allowed for symmetry).
-				if (route === "still") {
-					return {
-						content: [
-							{ type: "text", text: `${filename} (passthrough):` },
-							{ type: "image", data: buf.toString("base64"), mimeType: mime },
-						],
-						details: { path, mime, route, slides: 1 },
-					};
-				}
-
-				const count = Math.min(MAX_SLIDES, Math.max(1, Math.floor(params.count ?? 4)));
-				// Optional longest-side cap; omitted = source resolution (PDF
-				// pages always render at 96 dpi, then get capped if asked).
-				const cap =
-					typeof params.maxPx === "number" && Number.isFinite(params.maxPx) && params.maxPx > 0
-						? Math.floor(params.maxPx)
-						: undefined;
-				const scaleVf = cap ? `scale=min(iw\\,${cap}):min(ih\\,${cap}):force_original_aspect_ratio=decrease` : undefined;
-				let labels: string[] = [];
-				let outputs: string[] = [];
-
-				if (route === "video" || route === "webp") {
-					const ffmpeg = await bin("ffmpeg");
-					if (params.at) {
-						labels = params.at.split(",").map((s) => s.trim()).filter(Boolean);
-						for (const [i, t] of labels.entries()) {
-							const out = join(tmp, `frame-${i}.png`);
-							await execFileAsync(
-								ffmpeg,
-								["-ss", t, "-i", path, "-frames:v", "1",
-								 ...(scaleVf ? ["-vf", scaleVf] : []),
-								 "-y", out],
-								{ timeout: EXTRACT_TIMEOUT_MS },
-							);
-							outputs.push(out);
-						}
-					} else {
-						const duration = await probeDuration(path);
-						if (duration === undefined) {
-							return {
-								content: [{ type: "text", text: `vision_file_slides: cannot determine duration of ${filename}; pass explicit timestamps via \`at\`.` }],
-								details: { path, mime, route },
-								isError: true,
-							};
-						}
-						for (let i = 0; i < count; i++) {
-							const t = duration * ((i + 0.5) / count);
-							labels.push(`${t.toFixed(1)}s`);
-							const out = join(tmp, `frame-${i}.png`);
-							await execFileAsync(
-								ffmpeg,
-								["-ss", t.toFixed(3), "-i", path, "-frames:v", "1",
-								 ...(scaleVf ? ["-vf", scaleVf] : []),
-								 "-y", out],
-								{ timeout: EXTRACT_TIMEOUT_MS },
-							);
-							outputs.push(out);
-						}
-					}
-				} else if (mime === "application/pdf") {
-					const pdftoppm = await bin("pdftoppm");
-					const pages = params.at
-						? params.at.split(",").map((s) => Number.parseInt(s.trim(), 10)).filter((n) => Number.isFinite(n) && n > 0)
-						: await evenlySpacedPages(path, count);
-					if (pages.length === 0) {
-						return {
-							content: [{ type: "text", text: `vision_file_slides: no valid pages parsed for ${filename}.` }],
-							details: { path, mime, route },
-							isError: true,
-						};
-					}
-					for (const [i, page] of pages.slice(0, MAX_SLIDES).entries()) {
-						labels.push(`page ${page}`);
-						const out = join(tmp, `page-${i}`);
-						await execFileAsync(
-							pdftoppm,
-							["-f", String(page), "-l", String(page), "-r", "96", "-png", "-singlefile", path, out],
-							{ timeout: EXTRACT_TIMEOUT_MS },
-						);
-						if (scaleVf) {
-							// Downscale the rendered page to the requested cap.
-							const ffmpeg = await bin("ffmpeg");
-							const capped = `${out}-cap.png`;
-							await execFileAsync(
-								ffmpeg,
-								["-i", `${out}.png`, "-vf", scaleVf, "-y", capped],
-								{ timeout: EXTRACT_TIMEOUT_MS },
-							);
-							outputs.push(capped);
-						} else {
-							outputs.push(`${out}.png`);
-						}
-					}
-				} else {
-					return {
-						content: [
-							{ type: "text", text: `vision_file_slides: ${filename} (${mime}) is not a video, GIF, or PDF — nothing to extract. Use vision_file_enquire to ask about it.` },
-						],
-						details: { path, mime, route },
-						isError: true,
-					};
-				}
-
-				const images = outputs
-					.filter((f) => {
-						try {
-							statSync(f);
-							return true;
-						} catch {
-							return false;
-						}
-					})
-					.map((f) => ({
-						type: "image" as const,
-						data: readFileSync(f).toString("base64"),
-						mimeType: "image/png",
-					}));
-
-				if (images.length === 0) {
-					return {
-						content: [{ type: "text", text: `vision_file_slides: extraction produced no images for ${filename}.` }],
-						details: { path, mime, route },
-						isError: true,
-					};
-				}
-
-				const kind = route === "video" || route === "webp" ? "frames" : "pages";
+			// Still image: passthrough — first-class content (the file itself),
+			// not a derivative, so it stays a raw ImageContent block.
+			if (route === "still") {
 				return {
 					content: [
-						{ type: "text", text: `${kind === "frames" ? "Frames" : "Pages"} of ${filename} at ${labels.join(", ")}:` },
-						...images,
+						{ type: "text", text: `${filename} (passthrough):` },
+						{ type: "image", data: buf.toString("base64"), mimeType: mime },
 					],
-					details: { path, mime, route, labels, slides: images.length },
+					details: { path, mime, route, slides: 1 },
 				};
-			} catch (err) {
+			}
+
+			const count = Math.min(MAX_SLIDES, Math.max(1, Math.floor(params.count ?? 4)));
+			// Optional longest-side cap; omitted = source resolution (PDF
+			// pages always render at 96 dpi, then get capped if asked).
+			const cap =
+				typeof params.maxPx === "number" && Number.isFinite(params.maxPx) && params.maxPx > 0
+					? Math.floor(params.maxPx)
+					: undefined;
+			const isFrames = route === "video" || route === "webp";
+			const isPdf = mime === "application/pdf";
+
+			if (!isFrames && !isPdf) {
 				return {
 					content: [
-						{ type: "text", text: `vision_file_slides: extraction failed for ${filename}: ${(err as Error).message}` },
+						{ type: "text", text: `vision_file_slides: ${filename} (${mime}) is not a video, GIF, or PDF — nothing to extract. Use vision_file_enquire to ask about it.` },
 					],
 					details: { path, mime, route },
 					isError: true,
 				};
-			} finally {
-				rmSync(tmp, { recursive: true, force: true });
 			}
+
+			// Slides are *derivative* visuals — a frame or page rendered from the
+			// source file — so they travel as a self-contained link: the marker
+			// carries the path + selection, and the provider-boundary rewriter
+			// renders it on demand (cached per recipe). Nothing binary is stored
+			// in context or the session file, and the slides survive a pi restart
+			// by re-rendering from the file on disk.
+			let sel: number[] = [];
+			let labels: string[] = [];
+
+			if (isFrames) {
+				if (params.at) {
+					for (const entry of params.at.split(",").map((s) => s.trim()).filter(Boolean)) {
+						const t = Number.parseFloat(entry);
+						if (Number.isFinite(t) && t >= 0) {
+							sel.push(Math.round(t * 1000) / 1000);
+							labels.push(entry);
+						}
+					}
+					if (sel.length === 0) {
+						return {
+							content: [{ type: "text", text: `vision_file_slides: no valid timestamps parsed for ${filename}.` }],
+							details: { path, mime, route },
+							isError: true,
+						};
+					}
+				} else {
+					const duration = await probeDuration(path);
+					if (duration === undefined) {
+						return {
+							content: [{ type: "text", text: `vision_file_slides: cannot determine duration of ${filename}; pass explicit timestamps via \`at\`.` }],
+							details: { path, mime, route },
+							isError: true,
+						};
+					}
+					for (let i = 0; i < count; i++) {
+						const t = duration * ((i + 0.5) / count);
+						sel.push(Math.round(t * 1000) / 1000);
+						labels.push(`${t.toFixed(1)}s`);
+					}
+				}
+			} else {
+				const pages = params.at
+					? params.at.split(",").map((s) => Number.parseInt(s.trim(), 10)).filter((n) => Number.isFinite(n) && n > 0)
+					: await evenlySpacedPages(path, count);
+				if (pages.length === 0) {
+					return {
+						content: [{ type: "text", text: `vision_file_slides: no valid pages parsed for ${filename}.` }],
+						details: { path, mime, route },
+						isError: true,
+					};
+				}
+				sel = pages.slice(0, MAX_SLIDES);
+				labels = sel.map((p) => `page ${p}`);
+			}
+
+			const routeCode = isFrames ? "f" : "p";
+			const pathB64 = Buffer.from(resolve(path), "utf8").toString("base64url");
+			const capPart = cap ? `~${cap}` : "";
+			const marker = `[vision-slides:${pathB64}:${routeCode}:${sel.join(",")}${capPart}]`;
+
+			return {
+				content: [
+					{ type: "text", text: `${isFrames ? "Frames" : "Pages"} of ${filename} at ${labels.join(", ")}:\n${marker}` },
+				],
+				details: { path, mime, route, labels, slides: sel.length },
+			};
 		},
 	});
 
@@ -1103,12 +1122,13 @@ export default async function (pi: ExtensionAPI) {
 	//    becomes an explanatory placeholder. Because the injection is
 	//    deterministic from history, the prefix cache stays stable across
 	//    requests.
-	// 2. Ingested PDF page images ride a *self-contained* marker
-	//    (`[vision-pages:<base64url(path)>:range@dpi]`): the rewriter renders
-	//    the pages with pdftoppm on demand (cached per path:range@dpi) and
+	// 2. Derived visuals — ingested PDF page images and vision_file_slides
+	//    frames/pages — ride *self-contained* markers (`[vision-pages:...]`,
+	//    `[vision-slides:<base64url(path)>:<f|p>:<sel>[~<cap>]]`): the rewriter
+	//    renders them on demand (pdftoppm / ffmpeg, cached per recipe) and
 	//    injects them as `image_url` parts. Nothing binary sits in context or
-	//    the session file, and a pi restart costs nothing — the marker
-	//    carries the path, so pages are re-rendered from the file on disk.
+	//    the session file, and a pi restart costs nothing — the marker carries
+	//    the path, so the visuals are re-rendered from the file on disk.
 	// 3. Legacy safety net: a video MIME that somehow rides as an `image_url`
 	//    data URL (older sessions, or an ImageContent block with a video
 	//    MIME) is still mapped to `video_url` on Radiance / placeholder
@@ -1163,6 +1183,9 @@ export default async function (pi: ExtensionAPI) {
 				if (replaced.includes("[vision-pages:")) {
 					replaced = await expandPagesMarkers(replaced, inject, imageCapable, label);
 				}
+				if (replaced.includes("[vision-slides:")) {
+					replaced = await expandSlidesMarkers(replaced, inject, imageCapable, label);
+				}
 				if (replaced !== content) {
 					changed = true;
 					msg.content = replaced;
@@ -1170,7 +1193,7 @@ export default async function (pi: ExtensionAPI) {
 			} else if (Array.isArray(content)) {
 				for (let i = 0; i < content.length; i++) {
 					const part = content[i] as { type?: string; text?: string; image_url?: { url?: string } } | null;
-					if (part?.type === "text" && typeof part.text === "string" && (part.text.includes("[vision-ingest:") || part.text.includes("[vision-pages:"))) {
+					if (part?.type === "text" && typeof part.text === "string" && (part.text.includes("[vision-ingest:") || part.text.includes("[vision-pages:") || part.text.includes("[vision-slides:"))) {
 						let replaced = part.text;
 						if (replaced.includes("[vision-ingest:")) {
 							INGEST_MARKER_RE.lastIndex = 0;
@@ -1178,6 +1201,9 @@ export default async function (pi: ExtensionAPI) {
 						}
 						if (replaced.includes("[vision-pages:")) {
 							replaced = await expandPagesMarkers(replaced, inject, imageCapable, label);
+						}
+						if (replaced.includes("[vision-slides:")) {
+							replaced = await expandSlidesMarkers(replaced, inject, imageCapable, label);
 						}
 						if (replaced !== part.text) {
 							changed = true;
@@ -1272,6 +1298,72 @@ async function renderPagesPngB64(path: string, first: number, last: number, dpi:
 				return na - nb;
 			})
 			.map((f) => readFileSync(join(dir, f)).toString("base64"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+/** ffmpeg scale filter capping the longest side at `cap` px (never upscales). */
+function scaleVfFor(cap: number): string {
+	return `scale=min(iw\\,${cap}):min(ih\\,${cap}):force_original_aspect_ratio=decrease`;
+}
+
+/**
+ * Extract the frames of a video/GIF at `times` (seconds) as base64 PNGs via
+ * ffmpeg, optionally capping the longest side. Called on demand by the
+ * provider-boundary rewriter — cached per recipe, so a warm session pays
+ * this at most once per (path, selection, cap).
+ */
+async function renderSlideFramesB64(path: string, times: number[], cap?: number): Promise<string[]> {
+	const ffmpeg = await bin("ffmpeg");
+	const dir = mkdtempSync(join(tmpdir(), "vision-slides-"));
+	try {
+		const b64s: string[] = [];
+		for (const [i, t] of times.entries()) {
+			const out = join(dir, `frame-${i}.png`);
+			await execFileAsync(
+				ffmpeg,
+				["-ss", String(t), "-i", path, "-frames:v", "1",
+				 ...(cap ? ["-vf", scaleVfFor(cap)] : []),
+				 "-y", out],
+				{ timeout: EXTRACT_TIMEOUT_MS },
+			);
+			b64s.push(readFileSync(out).toString("base64"));
+		}
+		return b64s;
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+/**
+ * Render specific pages of a PDF as base64 PNGs via pdftoppm (96 dpi, ~print
+ * size), optionally capping the longest side with ffmpeg. The slide-side
+ * sibling of renderPagesPngB64: it renders a discrete page selection rather
+ * than a contiguous range.
+ */
+async function renderSlidePdfPagesB64(path: string, pages: number[], cap?: number): Promise<string[]> {
+	const pdftoppm = await bin("pdftoppm");
+	const dir = mkdtempSync(join(tmpdir(), "vision-slides-"));
+	try {
+		const b64s: string[] = [];
+		for (const page of pages) {
+			const out = join(dir, `page-${page}`);
+			await execFileAsync(
+				pdftoppm,
+				["-f", String(page), "-l", String(page), "-r", "96", "-png", "-singlefile", path, out],
+				{ timeout: EXTRACT_TIMEOUT_MS },
+			);
+			let file = `${out}.png`;
+			if (cap) {
+				const ffmpeg = await bin("ffmpeg");
+				const capped = `${out}-cap.png`;
+				await execFileAsync(ffmpeg, ["-i", file, "-vf", scaleVfFor(cap), "-y", capped], { timeout: EXTRACT_TIMEOUT_MS });
+				file = capped;
+			}
+			b64s.push(readFileSync(file).toString("base64"));
+		}
+		return b64s;
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
