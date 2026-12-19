@@ -13,9 +13,9 @@ session context.
 
 | Tool | Params | What it returns |
 | --- | --- | --- |
-| `vision_file_enquire` | `path`, `prompt`, `detail`, `reasoning` | One round trip: file → engine → **text answer**. The workhorse. |
-| `vision_file_slides` | `path`, `at`, `count`, `maxPx` | Up to 6 **images** (key frames / key pages) as *derivative links* — rendered on demand, never stored, restart-safe. |
-| `vision_file_full_ingest` | `path`, `textOnly` | The file itself becomes **context-resident**, for repeated questions. |
+| `vision_file_enquire` | `path`, `prompt`, `detail`, `reasoning` | Ask a question about a file to a detached single Q/A vision LLM. Doesn't pollute the context with the media itself, returns text only, but any subsequent questions via this tool would have to re-read the image. |
+| `vision_file_slides` | `path`, `at`, `count`, `maxPx` | Ask AI to provide you the exact slides you are asking for. The slides returned are loaded into the chat context. High definition. Up to 6 **images**. |
+| `vision_file_full_ingest` | `path`, `textOnly` | The full file becomes **context-resident**. Use when you are gonna ask repeated questions about the same file. |
 
 ### `vision_file_enquire`
 
