@@ -89,6 +89,26 @@ anywhere else they are replaced by explanatory text (see Degradation).
 Stills and rendered frames/pages (ingested PDF pages, slide derivatives)
 ride as `image_url`, which travels to any image-capable endpoint.
 
+## Vision hack protection
+
+Every image byte handed to an LLM — enquire's still / webp-fallback
+`image_url` payloads, ingested and passthrough stills, and every rendered
+frame or page (video slides, PDF slide pages, ingested PDF pages,
+single-frame GIFs) — first gets a **1 px white border added from each
+side**. PNGs are bordered in-process (inflate → defilter → pad →
+re-encode); anything else (jpeg/webp/bmp/gif) is decoded to a PNG by
+ffmpeg and then bordered by the same codec. If bordering fails (exotic
+PNG, no ffmpeg), the image rides unbordered rather than being dropped.
+Video (`video_url`) and native `file` parts are not image data and are
+not touched.
+
+To switch the protection off, set `PI_VISION_NO_BORDER` to any value
+except `""`, `0`, `false`, `no`, or `off`:
+
+```sh
+PI_VISION_NO_BORDER=1 pi   # images ride unbordered
+```
+
 ## Measured costs (live, `usage.prompt_tokens`)
 
 | payload | tokens |

@@ -64,6 +64,14 @@
  *         automatically after a restart; `textOnly: true` skips the images
  *         for a much cheaper resident footprint.
  *
+ * Vision hack protection: every image byte handed to an LLM — enquire's
+ * still / webp-fallback `image_url` payloads, ingested and passthrough
+ * stills, and every rendered frame or page — first gets a 1 px white
+ * border added from each side. `PI_VISION_NO_BORDER` switches the
+ * protection off. PNGs are bordered in-process; anything else is decoded
+ * to a PNG by ffmpeg and then bordered by the same in-process codec.
+ * Video and native `file` parts are not image data and are not touched.
+ *
  * Binary paths (ffmpeg, ffprobe, pdftoppm): resolved from, in order,
  *   1. `PI_VISION_FFMPEG` / `PI_VISION_FFPROBE` / `PI_VISION_PDFTOPPM` env vars
  *   2. `vision-bin.ts` next to this file, or `~/.pi/agent/vision-bin.ts` — the
@@ -77,11 +85,12 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { readFileSync, statSync, mkdtempSync, rmSync, readdirSync } from "node:fs";
+import { readFileSync, writeFileSync, statSync, mkdtempSync, rmSync, readdirSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { basename, extname, join, resolve } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { promisify } from "node:util";
+import { inflate, deflate } from "node:zlib";
 import { Container, Image as TuiImage, Spacer, Text } from "@earendil-works/pi-tui";
 
 const execFileAsync = promisify(execFile);
@@ -152,6 +161,328 @@ async function bin(name: BinName): Promise<string> {
 	const generated = generatedBins[name];
 	if (generated) return generated;
 	return name; // PATH fallback
+}
+
+// ---------------------------------------------------------------------------
+// Vision hack protection: 1 px white border on every image
+// ---------------------------------------------------------------------------
+//
+// Every image this extension hands to an LLM — enquire's still /
+// webp-fallback `image_url` payloads, ingested and passthrough stills, and
+// every rendered frame or page — first gets a 1 px white border added from
+// each side. `PI_VISION_NO_BORDER` switches the protection off (any value
+// except "", 0/false/no/off).
+//
+// PNGs are bordered in-process (inflate, defilter, pad, re-encode with the
+// None filter — no external binary); anything else (jpeg/webp/bmp/gif) is
+// first decoded to a PNG by ffmpeg, then bordered by the same in-process
+// codec. ffmpeg's own `pad` filter is deliberately not used for the border:
+// at least one shipped ffmpeg build mis-evaluates its x/y offsets, which
+// would silently drop or misplace the border. If neither path works (exotic
+// PNG, no ffmpeg), the image rides unbordered rather than being dropped —
+// the same graceful degradation the rest of the extension uses. Video
+// (`video_url`) and native `file` parts are not image data and are not
+// touched.
+//
+// The border is applied where frames/pages are rendered, so the cached
+// renders stay consistent and the TUI shows exactly what the model sees.
+
+const PNG_SIG = "\x89PNG\r\n\x1a\n";
+
+/** The escape hatch: PI_VISION_NO_BORDER switches the border off. */
+function borderDisabled(): boolean {
+	const v = process.env.PI_VISION_NO_BORDER;
+	return v !== undefined && v !== "" && !/^(0|false|no|off)$/i.test(v);
+}
+
+function inflateBuf(buf: Buffer): Promise<Buffer> {
+	return new Promise((resolve, reject) => inflate(buf, (err, out) => (err ? reject(err) : resolve(out))));
+}
+
+function deflateBuf(buf: Buffer): Promise<Buffer> {
+	return new Promise((resolve, reject) => deflate(buf, (err, out) => (err ? reject(err) : resolve(out))));
+}
+
+const CRC_TABLE = (() => {
+	const table = new Uint32Array(256);
+	for (let n = 0; n < 256; n++) {
+		let c = n;
+		for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+		table[n] = c >>> 0;
+	}
+	return table;
+})();
+
+function crc32(buf: Buffer): number {
+	let c = 0xffffffff;
+	for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
+	return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+	const typeBuf = Buffer.from(type, "latin1");
+	const len = Buffer.alloc(4);
+	len.writeUInt32BE(data.length, 0);
+	const crc = Buffer.alloc(4);
+	crc.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+	return Buffer.concat([len, typeBuf, data, crc]);
+}
+
+type PngImage = {
+	width: number;
+	height: number;
+	bitDepth: number;
+	colorType: number;
+	interlace: number;
+	palette?: Buffer;
+	trns?: Buffer;
+	idat: Buffer;
+};
+
+/** Parse the chunk structure; undefined when the input is not a readable PNG. */
+function parsePng(buf: Buffer): PngImage | undefined {
+	if (buf.length < 8 || buf.subarray(0, 8).toString("latin1") !== PNG_SIG) return undefined;
+	let ihdr: Buffer | undefined;
+	let palette: Buffer | undefined;
+	let trns: Buffer | undefined;
+	const idat: Buffer[] = [];
+	let off = 8;
+	while (off + 12 <= buf.length) {
+		const len = buf.readUInt32BE(off);
+		if (off + 12 + len > buf.length) return undefined; // truncated
+		const type = buf.subarray(off + 4, off + 8).toString("latin1");
+		const data = buf.subarray(off + 8, off + 8 + len);
+		if (type === "IHDR") ihdr = Buffer.from(data);
+		else if (type === "PLTE") palette = Buffer.from(data);
+		else if (type === "tRNS") trns = Buffer.from(data);
+		else if (type === "IDAT") idat.push(Buffer.from(data));
+		else if (type === "IEND") break;
+		off += 12 + len;
+	}
+	if (!ihdr || ihdr.length < 13) return undefined;
+	return {
+		width: ihdr.readUInt32BE(0),
+		height: ihdr.readUInt32BE(4),
+		bitDepth: ihdr[8],
+		colorType: ihdr[9],
+		interlace: ihdr[12],
+		palette,
+		trns,
+		idat: Buffer.concat(idat),
+	};
+}
+
+/** Samples per pixel for a color type (0 gray, 2 RGB, 3 indexed, 4 gray+A, 6 RGBA). */
+function pngChannels(colorType: number): number {
+	switch (colorType) {
+		case 0: return 1;
+		case 2: return 3;
+		case 3: return 1;
+		case 4: return 2;
+		case 6: return 4;
+		default: return 0;
+	}
+}
+
+function paethPredictor(a: number, b: number, c: number): number {
+	const p = a + b - c;
+	const pa = Math.abs(p - a);
+	const pb = Math.abs(p - b);
+	const pc = Math.abs(p - c);
+	return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+}
+
+/**
+ * Defiltered pixel rows (one Buffer per scanline), or undefined when the
+ * pixel data cannot be decoded here: interlaced, sub-8-bit, unsupported
+ * color type, or corrupt/truncated IDAT.
+ */
+async function pngPixelRows(img: PngImage): Promise<Buffer[] | undefined> {
+	const channels = pngChannels(img.colorType);
+	if (channels === 0 || img.interlace !== 0) return undefined;
+	if (img.bitDepth !== 8 && img.bitDepth !== 16) return undefined;
+	const bpp = Math.ceil((img.bitDepth * channels) / 8);
+	const rowBytes = img.width * bpp;
+	let raw: Buffer;
+	try {
+		raw = await inflateBuf(img.idat);
+	} catch {
+		return undefined;
+	}
+	if (raw.length !== img.height * (1 + rowBytes)) return undefined;
+	const rows: Buffer[] = [];
+	let prev = Buffer.alloc(rowBytes);
+	for (let y = 0; y < img.height; y++) {
+		const base = y * (1 + rowBytes);
+		const filter = raw[base];
+		const cur = Buffer.from(raw.subarray(base + 1, base + 1 + rowBytes));
+		switch (filter) {
+			case 0:
+				break;
+			case 1: // Sub
+				for (let i = bpp; i < rowBytes; i++) cur[i] = (cur[i] + cur[i - bpp]) & 0xff;
+				break;
+			case 2: // Up
+				for (let i = 0; i < rowBytes; i++) cur[i] = (cur[i] + prev[i]) & 0xff;
+				break;
+			case 3: // Average
+				for (let i = 0; i < rowBytes; i++) {
+					const left = i >= bpp ? cur[i - bpp] : 0;
+					cur[i] = (cur[i] + ((left + prev[i]) >> 1)) & 0xff;
+				}
+				break;
+			case 4: // Paeth
+				for (let i = 0; i < rowBytes; i++) {
+					const a = i >= bpp ? cur[i - bpp] : 0;
+					const b = prev[i];
+					const c = i >= bpp ? prev[i - bpp] : 0;
+					cur[i] = (cur[i] + paethPredictor(a, b, c)) & 0xff;
+				}
+				break;
+			default:
+				return undefined;
+		}
+		rows.push(cur);
+		prev = cur;
+	}
+	return rows;
+}
+
+/**
+ * Add the 1 px white border to a PNG in-process: inflate, defilter, pad
+ * every scanline (a white row above and below, a white pixel at both ends
+ * of every content row), re-encode with the None filter. Indexed images
+ * get a white palette entry appended when they lack one. Returns undefined
+ * when the PNG cannot be handled here — callers fall back to ffmpeg's pad.
+ */
+async function pngAddWhiteBorder(buf: Buffer): Promise<Buffer | undefined> {
+	const img = parsePng(buf);
+	if (!img || img.width === 0 || img.height === 0) return undefined;
+	const channels = pngChannels(img.colorType);
+	if (channels === 0) return undefined;
+	const bpp = Math.ceil((img.bitDepth * channels) / 8);
+
+	let palette = img.palette;
+	let whiteIndex = 0;
+	if (img.colorType === 3) {
+		if (!palette) return undefined;
+		const entries = Math.floor(palette.length / 3);
+		let white = -1;
+		for (let i = 0; i < entries; i++) {
+			if (palette[i * 3] === 255 && palette[i * 3 + 1] === 255 && palette[i * 3 + 2] === 255) {
+				white = i;
+				break;
+			}
+		}
+		if (white >= 0) {
+			whiteIndex = white;
+		} else if (entries < 256) {
+			palette = Buffer.concat([palette, Buffer.from([255, 255, 255])]);
+			whiteIndex = entries;
+		} else {
+			return undefined; // palette full and no white entry
+		}
+	}
+
+	const rows = await pngPixelRows(img);
+	if (!rows) return undefined;
+
+	const rowBytes = (img.width + 2) * bpp;
+	const whiteRow = () => {
+		const row = Buffer.alloc(rowBytes);
+		if (img.colorType === 3) row.fill(whiteIndex);
+		else row.fill(0xff); // white in every channel, opaque
+		return row;
+	};
+	const outRows: Buffer[] = [whiteRow()];
+	for (const row of rows) {
+		const line = whiteRow();
+		row.copy(line, bpp);
+		outRows.push(line);
+	}
+	outRows.push(whiteRow());
+
+	const stride = 1 + rowBytes;
+	const raw = Buffer.alloc(outRows.length * stride);
+	for (const [y, row] of outRows.entries()) {
+		raw[y * stride] = 0; // filter: None
+		row.copy(raw, y * stride + 1);
+	}
+	const idat = await deflateBuf(raw);
+
+	const ihdr = Buffer.alloc(13);
+	ihdr.writeUInt32BE(img.width + 2, 0);
+	ihdr.writeUInt32BE(img.height + 2, 4);
+	ihdr[8] = img.bitDepth;
+	ihdr[9] = img.colorType;
+	ihdr[10] = 0; // compression: deflate
+	ihdr[11] = 0; // filter method: adaptive
+	ihdr[12] = 0; // interlace: none
+	const chunks: Buffer[] = [Buffer.from(PNG_SIG, "latin1"), pngChunk("IHDR", ihdr)];
+	if (palette) chunks.push(pngChunk("PLTE", palette));
+	if (img.trns) chunks.push(pngChunk("tRNS", img.trns));
+	chunks.push(pngChunk("IDAT", idat), pngChunk("IEND", Buffer.alloc(0)));
+	return Buffer.concat(chunks);
+}
+
+/**
+ * Border a non-PNG image (jpeg/webp/bmp/gif): ffmpeg decodes/converts it to
+ * a lossless PNG, then the in-process borderer adds the 1 px white border —
+ * the same codec used for PNG input, so every image this extension sends is
+ * bordered by identical, tested code. Returns undefined when ffmpeg is
+ * unavailable or either step fails.
+ *
+ * ffmpeg's `pad` filter is deliberately not used for the border: at least
+ * one shipped build mis-evaluates its x/y offsets (only some values take
+ * effect), which would silently drop or misplace the border. Decoding via
+ * ffmpeg and bordering in-process keeps the protection correct regardless
+ * of the local ffmpeg build.
+ */
+async function ffmpegBorderPng(buf: Buffer): Promise<Buffer | undefined> {
+	let dir: string | undefined;
+	try {
+		const ffmpeg = await bin("ffmpeg");
+		dir = mkdtempSync(join(tmpdir(), "vision-border-"));
+		const input = join(dir, "input");
+		const output = join(dir, "decoded.png");
+		writeFileSync(input, buf);
+		await execFileAsync(
+			ffmpeg,
+			// -frames:v 1: this funnel only ever handles stills, and ffmpeg's
+			// gif demuxer otherwise emits a trailing frame the image2 muxer
+			// rejects ("Cannot write more than one file with the same name").
+			["-i", input, "-frames:v", "1", "-y", output],
+			{ timeout: EXTRACT_TIMEOUT_MS },
+		);
+		return await pngAddWhiteBorder(readFileSync(output));
+	} catch {
+		return undefined;
+	} finally {
+		if (dir) rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+/**
+ * The single funnel for image bytes on their way to an LLM: add the 1 px
+ * white border unless PI_VISION_NO_BORDER is set. PNGs are bordered in
+ * process; anything else is decoded to a PNG by ffmpeg and then bordered by
+ * the same in-process codec (so the MIME may change). When neither path
+ * works the image rides unbordered rather than being dropped. Returns the
+ * payload and its MIME.
+ */
+async function borderForLlm(buf: Buffer, mime: string): Promise<{ buf: Buffer; mime: string }> {
+	if (borderDisabled()) return { buf, mime };
+	if (mime === "image/png") {
+		try {
+			const bordered = await pngAddWhiteBorder(buf);
+			if (bordered) return { buf: bordered, mime: "image/png" };
+		} catch {
+			// undecodable here; try ffmpeg
+		}
+	}
+	const bordered = await ffmpegBorderPng(buf);
+	if (bordered) return { buf: bordered, mime: "image/png" };
+	return { buf, mime };
 }
 
 // ---------------------------------------------------------------------------
@@ -872,12 +1203,19 @@ export default async function (pi: ExtensionAPI) {
 			let prompt = params.prompt ?? "Describe this file's content.";
 			if (MOTION_ROUTES.has(route)) prompt += KEY_INSTRUCTION;
 
+			// Vision hack protection: still images (the `still` route, and the
+			// animated-webp `image_url` fallback below) get the 1 px white
+			// border before they leave for the engine. Video and file parts are
+			// not image data and ride untouched.
+			const stillPayload = route === "still" ? await borderForLlm(buf, mime) : undefined;
+			const stillUrl = stillPayload ? `data:${stillPayload.mime};base64,${stillPayload.buf.toString("base64")}` : undefined;
+
 			const partFor = (r: Route): EnginePart => {
 				switch (r) {
 					case "video":
 						return { type: "video_url", video_url: detail ? { url: dataUrl, detail } : { url: dataUrl } };
 					case "still":
-						return { type: "image_url", image_url: detail ? { url: dataUrl, detail } : { url: dataUrl } };
+						return { type: "image_url", image_url: detail ? { url: stillUrl!, detail } : { url: stillUrl! } };
 					case "webp":
 						return { type: "video_url", video_url: detail ? { url: dataUrl, detail } : { url: dataUrl } };
 					case "file":
@@ -895,8 +1233,11 @@ export default async function (pi: ExtensionAPI) {
 			// engine refuses it (only the first frame would be seen then).
 			let usedRoute = route;
 			if (route === "webp" && !result.ok) {
+				// The fallback rides as an image_url payload: border it too.
+				const fallbackStill = await borderForLlm(buf, mime);
+				const fallbackUrl = `data:${fallbackStill.mime};base64,${fallbackStill.buf.toString("base64")}`;
 				const fallback = await postChat(
-					[{ type: "text", text: prompt }, { type: "image_url", image_url: detail ? { url: dataUrl, detail } : { url: dataUrl } }],
+					[{ type: "text", text: prompt }, { type: "image_url", image_url: detail ? { url: fallbackUrl, detail } : { url: fallbackUrl } }],
 					signal,
 					params.reasoning ?? "minimal",
 				);
@@ -1016,12 +1357,15 @@ export default async function (pi: ExtensionAPI) {
 			const filename = basename(path);
 
 			// Still image: passthrough — first-class content (the file itself),
-			// not a derivative, so it stays a raw ImageContent block.
+			// not a derivative, so it stays a raw ImageContent block. The vision
+			// hack protection borders it before it enters context (and so before
+			// it reaches the model).
 			if (route === "still") {
+				const bordered = await borderForLlm(buf, mime);
 				return {
 					content: [
 						{ type: "text", text: `${filename} (passthrough):` },
-						{ type: "image", data: buf.toString("base64"), mimeType: mime },
+						{ type: "image", data: bordered.buf.toString("base64"), mimeType: bordered.mime },
 					],
 					details: { path, mime, route, slides: 1 },
 				};
@@ -1281,7 +1625,11 @@ export default async function (pi: ExtensionAPI) {
 			// output. Derived visuals (slides frames/pages) are *not* handled
 			// here — they are re-derivable and travel as links instead.
 			if (mime === "image/png" || mime === "image/jpeg" || mime === "image/webp" || mime === "image/bmp") {
-				const b64 = buf.toString("base64");
+				// Vision hack protection: border the still before it becomes
+				// context-resident ImageContent — it is re-sent with every
+				// request from here on.
+				const bordered = await borderForLlm(buf, mime);
+				const b64 = bordered.buf.toString("base64");
 				if (b64.length > MAX_BODY_MIB * 1024 * 1024) {
 					return {
 						content: [{ type: "text", text: `vision_file_full_ingest: ${name} is too large to inline (base64 would exceed ${MAX_BODY_MIB} MiB).` }],
@@ -1289,13 +1637,13 @@ export default async function (pi: ExtensionAPI) {
 						isError: true,
 					};
 				}
-				const sizeMiB = (buf.length / (1024 * 1024)).toFixed(1);
+				const sizeMiB = (bordered.buf.length / (1024 * 1024)).toFixed(1);
 				return {
 					content: [
-						{ type: "text", text: `Ingested ${name} (${mime}, ${sizeMiB} MiB) into the session context as a still image. It is re-sent with every request from now on and works on any image-capable provider.` },
-						{ type: "image", data: b64, mimeType: mime },
+						{ type: "text", text: `Ingested ${name} (${bordered.mime}, ${sizeMiB} MiB) into the session context as a still image. It is re-sent with every request from now on and works on any image-capable provider.` },
+						{ type: "image", data: b64, mimeType: bordered.mime },
 					],
-					details: { path, mime, sizeBytes: buf.length },
+					details: { path, mime, sizeBytes: bordered.buf.length },
 				};
 			}
 
@@ -1312,14 +1660,17 @@ export default async function (pi: ExtensionAPI) {
 			if (mime === "image/gif" && (await countMediaFrames(path)) === 1) {
 				const png = await gifFirstFramePng(path);
 				if (png) {
-					const b64 = png.toString("base64");
+					// Vision hack protection: border the extracted frame before
+					// it becomes context-resident ImageContent.
+					const still = await borderForLlm(png, "image/png");
+					const b64 = still.buf.toString("base64");
 					if (b64.length <= MAX_BODY_MIB * 1024 * 1024) {
 						return {
 							content: [
-								{ type: "text", text: `Ingested ${name} (single-frame GIF, first frame as PNG, ${(png.length / 1024).toFixed(0)} KiB) into the session context as a still image. It is re-sent with every request from now on and works on any image-capable provider.` },
-								{ type: "image", data: b64, mimeType: "image/png" },
+								{ type: "text", text: `Ingested ${name} (single-frame GIF, first frame as PNG, ${(still.buf.length / 1024).toFixed(0)} KiB) into the session context as a still image. It is re-sent with every request from now on and works on any image-capable provider.` },
+								{ type: "image", data: b64, mimeType: still.mime },
 							],
-							details: { path, mime, payloadMime: "image/png", stillGif: true },
+							details: { path, mime, payloadMime: still.mime, stillGif: true },
 						};
 					}
 				}
@@ -1533,14 +1884,23 @@ async function renderPagesPngB64(path: string, first: number, last: number, dpi:
 			["-png", "-r", String(dpi), "-f", String(first), "-l", String(last), path, join(dir, "page")],
 			{ timeout: EXTRACT_TIMEOUT_MS },
 		);
-		return readdirSync(dir)
+		const files = readdirSync(dir)
 			.filter((f) => /^page.*\.png$/i.test(f))
 			.sort((a, b) => {
 				const na = Number.parseInt(a.match(/(\d+)/)?.[1] ?? "0", 10);
 				const nb = Number.parseInt(b.match(/(\d+)/)?.[1] ?? "0", 10);
 				return na - nb;
-			})
-			.map((f) => readFileSync(join(dir, f)).toString("base64"));
+			});
+		const b64s: string[] = [];
+		for (const f of files) {
+			const png = readFileSync(join(dir, f));
+			// Vision hack protection: border each page image (pdftoppm output is
+			// always in-process borderable; on the off chance one is not, it
+			// rides unbordered rather than failing the render).
+			const bordered = borderDisabled() ? png : (await pngAddWhiteBorder(png)) ?? png;
+			b64s.push(bordered.toString("base64"));
+		}
+		return b64s;
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -1564,14 +1924,19 @@ async function renderSlideFramesB64(path: string, times: number[], cap?: number)
 		const b64s: string[] = [];
 		for (const [i, t] of times.entries()) {
 			const out = join(dir, `frame-${i}.png`);
+			const vf = cap ? scaleVfFor(cap) : "";
 			await execFileAsync(
 				ffmpeg,
 				["-ss", String(t), "-i", path, "-frames:v", "1",
-				 ...(cap ? ["-vf", scaleVfFor(cap)] : []),
+				 ...(vf ? ["-vf", vf] : []),
 				 "-y", out],
 				{ timeout: EXTRACT_TIMEOUT_MS },
 			);
-			b64s.push(readFileSync(out).toString("base64"));
+			// Vision hack protection: border each frame in-process — ffmpeg's
+			// `pad` filter is not trusted (see ffmpegBorderPng).
+			const png = readFileSync(out);
+			const bordered = borderDisabled() ? png : (await pngAddWhiteBorder(png)) ?? png;
+			b64s.push(bordered.toString("base64"));
 		}
 		return b64s;
 	} finally {
@@ -1597,12 +1962,25 @@ async function renderSlidePdfPagesB64(path: string, pages: number[], cap?: numbe
 				["-f", String(page), "-l", String(page), "-r", "96", "-png", "-singlefile", path, out],
 				{ timeout: EXTRACT_TIMEOUT_MS },
 			);
-			let file = `${out}.png`;
+			const file = `${out}.png`;
 			if (cap) {
 				const ffmpeg = await bin("ffmpeg");
 				const capped = `${out}-cap.png`;
+				// Vision hack protection: border after capping, in-process —
+				// ffmpeg's `pad` filter is not trusted (see ffmpegBorderPng).
 				await execFileAsync(ffmpeg, ["-i", file, "-vf", scaleVfFor(cap), "-y", capped], { timeout: EXTRACT_TIMEOUT_MS });
-				file = capped;
+				const png = readFileSync(capped);
+				const bordered = borderDisabled() ? png : (await pngAddWhiteBorder(png)) ?? png;
+				b64s.push(bordered.toString("base64"));
+				continue;
+			} else if (!borderDisabled()) {
+				// No cap, no ffmpeg pass: border the pdftoppm PNG in-process.
+				// (pdftoppm output is always in-process borderable; on the off
+				// chance one is not, it rides unbordered.)
+				const png = readFileSync(file);
+				const bordered = (await pngAddWhiteBorder(png)) ?? png;
+				b64s.push(bordered.toString("base64"));
+				continue;
 			}
 			b64s.push(readFileSync(file).toString("base64"));
 		}
