@@ -24,8 +24,8 @@ Sends the file to the engine (default `http://127.0.0.1:8092/v1`, override
 minimal — the extension classifies, the engine adjudicates:
 
 - video / GIF / animated webp → `video_url` part (motion path; single-frame
-  GIFs are detected via ffprobe and routed as stills)
-- stills → `image_url` part
+  GIFs are detected via ffprobe and routed as still images)
+- still images → `image_url` part
 - everything else → `file` part (PDFs go through the engine's pdfium text
   extraction; whitelisted text types inline)
 
@@ -54,7 +54,7 @@ input; degrades with a clear message otherwise.
 For a file the user will ask *multiple* questions about, enquire re-reads
 it per question; ingest pays the cost once:
 
-- **stills** ride as ordinary `ImageContent` (cross-provider, restart-safe);
+- **still images** ride as ordinary `ImageContent` (cross-provider, restart-safe);
   they are first-class content, the same shape the built-in `read` tool
   produces, so they work on any provider and survive restarts via the
   session file;
@@ -86,13 +86,13 @@ it per question; ingest pays the cost once:
 
 Portability note: `video_url` and `file` parts are Radiance extensions;
 anywhere else they are replaced by explanatory text (see Degradation).
-Stills and rendered frames/pages (ingested PDF pages, slide derivatives)
+Still images and rendered frames/pages (ingested PDF pages, slide derivatives)
 ride as `image_url`, which travels to any image-capable endpoint.
 
 ## Vision hack protection
 
-Every image byte handed to an LLM — enquire's still / webp-fallback
-`image_url` payloads, ingested and passthrough stills, and every rendered
+Every image byte handed to an LLM — enquire's still-image / webp-fallback
+`image_url` payloads, ingested and passthrough still images, and every rendered
 frame or page (video slides, PDF slide pages, ingested PDF pages,
 single-frame GIFs) — first gets a **1 px white border added from each
 side**. PNGs are bordered in-process (inflate → defilter → pad →
