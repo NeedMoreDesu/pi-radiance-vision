@@ -804,8 +804,8 @@ export default async function (pi: ExtensionAPI) {
 		].join("\n"),
 		promptSnippet: "understand video, GIF, PDF, or image files via the local multimodal engine",
 		promptGuidelines: [
-			"Use vision_file_enquire to understand video, animated GIF, still image, or PDF files — the built-in read tool only handles text and single still frames.",
-			"Use vision_file_slides after vision_file_enquire when specific frames or pages of a video/PDF need to be seen directly (its KEY line points at them).",
+			"Use vision_file_enquire to understand the contents of video, animated GIF, still image, or PDF files. It does not load the files themselves into the current chat context - it launches a detached single Q/A LLM session and returns a text answer.",
+			"Use vision_file_slides after vision_file_enquire when specific frames or pages of a video/PDF need to be seen directly. It loads the image slides in the original quality into the chat context.",
 		],
 		parameters: Type.Object({
 			path: Type.String({ description: "Path to the file." }),
