@@ -213,3 +213,7 @@ Removing the extension is `pi remove git:github.com/NeedMoreDesu/pi-radiance-vis
 installed manually, plus any generated `vision-bin.ts`). Server-side
 PDF support is independent config/build flags and can be reverted on its
 own; the plain `image_url`/`video_url` paths are unaffected either way.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -1,8 +1,9 @@
 {
   "name": "pi-radiance-vision",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Pi extension: video, animated GIFs, still images, PDFs, and text files understood via a local Radiance engine — vision_file_enquire (text answers), vision_file_slides (key frames/pages), vision_file_full_ingest (context-resident)",
   "type": "module",
+  "license": "MIT",
   "keywords": [
     "pi-package",
     "pi-extension",

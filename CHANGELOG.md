@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.1.1] - 2026-12-19
+
+- Added MIT `LICENSE` and the `license` field in `package.json`. (0.1.0
+  shipped without one; npm versions are immutable, hence the bump.)
+
 ## [0.1.0] - 2026-12-19
 
 Initial release.
