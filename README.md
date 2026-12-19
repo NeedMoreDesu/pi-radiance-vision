@@ -109,6 +109,14 @@ except `""`, `0`, `false`, `no`, or `off`:
 PI_VISION_NO_BORDER=1 pi   # images ride unbordered
 ```
 
+### But why?
+
+Check out https://huggingface.co/blearyhope/Qwen4-35B-A3B-Genjutsu
+
+I've played a bit with it and it seems that image size change completely destroys the hack.
+
+Doesn't mean it will work for every possible hack, but 1 less attack vector.
+
 ## Measured costs (live, `usage.prompt_tokens`)
 
 | payload | tokens |
