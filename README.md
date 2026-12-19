@@ -141,16 +141,46 @@ be fully text (no figures, layout, or visuals worth seeing).
      since pi auto-loads every top-level `*.ts` there as an extension
   3. PATH
 
-## Setup
+## Permissions
+
+Pi extensions run with your full system permissions; this one asks for
+nothing beyond that, but here is exactly what it touches:
+
+- **Network:** HTTP requests to the Radiance engine at `PI_VISION_BASE_URL`
+  (default `http://127.0.0.1:8092/v1`). The override means it can be pointed
+  at any HTTP endpoint you choose.
+- **Subprocesses:** `ffmpeg`, `ffprobe`, and `pdftoppm`, resolved from
+  `PI_VISION_*` env vars, a `vision-bin.ts` constants file, or PATH
+  (see Requirements).
+- **Filesystem:** reads the files the session asks it to understand (any
+  path the session can name). Writes go **only** to throwaway `mkdtemp`
+  directories under the system temp dir (border rendering, slide/page
+  render caches, GIF transcodes); nothing persistent is written outside
+  them.
+
+Review the source before installing, as with any pi package: a single
+entry point, `extensions/vision-reader.ts`.
+
+## Install
 
 ```sh
-# 1. start your engine (whatever command starts your radiance server)
-# 2. load the extension:
-pi -e /path/to/pi-radiance-vision/extensions/vision-reader.ts
-#    …or symlink it into ~/.pi/agent/extensions/ to have it auto-loaded.
+# from GitHub:
+pi install git:github.com/NeedMoreDesu/pi-radiance-vision
+
+# or from a local checkout (development / testing):
+pi install /path/to/pi-radiance-vision
 ```
 
-Then ask the session to `vision_file_enquire` a file.
+`pi list` shows installed packages. Start your engine (whatever command
+starts your Radiance server), then ask the session to `vision_file_enquire`
+a file.
+
+For a quick one-off test without installing, point pi straight at the
+source file:
+
+```sh
+pi -e /path/to/pi-radiance-vision/extensions/vision-reader.ts
+```
 
 This repo ships a minimal `flake.nix` (no outputs), so it can be consumed
 as a flake input: link `extensions/vision-reader.ts` straight from the
@@ -170,7 +200,8 @@ input's store path.
 
 ## Rollback
 
-Removing the extension is deleting its file or symlink from
-`~/.pi/agent/extensions/` (plus any generated `vision-bin.ts`). Server-side
+Removing the extension is `pi remove git:github.com/NeedMoreDesu/pi-radiance-vision`
+(or deleting its file or symlink from `~/.pi/agent/extensions/` if it was
+installed manually, plus any generated `vision-bin.ts`). Server-side
 PDF support is independent config/build flags and can be reverted on its
 own; the plain `image_url`/`video_url` paths are unaffected either way.
