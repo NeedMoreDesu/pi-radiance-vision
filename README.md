@@ -1,13 +1,13 @@
 # pi-radiance-vision
 
 A pi extension that lets a session understand files the built-in `read`
-tool cannot: **video, animated GIF, still images, PDFs, and text files**.
-Media understanding is routed to the local Radiance engine and comes back
+tool cannot: **video, animated GIF, still images, PDFs, and text files**. No audio.
+
+Media understanding is routed to the **local Radiance engine** and comes back
 as text; two further tools put the visuals or the file itself into the
 session context.
 
-The name is deliberately modest: this covers pixels, pages, and prose.
-There is no audio path — the served model has no audio tower.
+**The tool does not function without a local Radiance engine!**
 
 ## Tools
 
